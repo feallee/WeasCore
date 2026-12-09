@@ -458,12 +458,20 @@ impl Machine {
     pub fn mem_read_bytes(&self, addr: u32, len: usize) -> Vec<u8> {
         let a = addr as usize;
         let inner = self.inner.borrow();
-        let end = (a + len).min(inner.mem.len());
-        inner.mem[a..end].to_vec()
+        let start = a.min(inner.mem.len());
+        let end = a.saturating_add(len).min(inner.mem.len());
+        if start >= end {
+            Vec::new()
+        } else {
+            inner.mem[start..end].to_vec()
+        }
     }
 
     pub fn mem_read_u32(&self, addr: u32) -> u32 {
         let b = self.mem_read_bytes(addr, 4);
-        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        let mut out = [0u8; 4];
+        let n = b.len().min(4);
+        out[..n].copy_from_slice(&b[..n]);
+        u32::from_le_bytes(out)
     }
 }
