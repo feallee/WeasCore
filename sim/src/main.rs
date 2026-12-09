@@ -4,27 +4,14 @@
 //!   weas-sim --elf test.elf --max-steps 200000
 //!   weas-sim --bin prog.bin --bin-addr 0 --max-steps 10000 --dump
 //!   weas-sim --elf test.elf --tohost 0x80001000
-//!   weas-sim --elf test.elf --arch-test
 //!
-//! `--arch-test` 使用 riscv-arch-test (ACT4) 的约定：
-//!   - `tohost` 低 32 位写 1 = PASS，写 3 = FAIL（Sail HTIF 约定）
-//!   - HTIF 控制台：低 32 位写字符，高 32 位写 0x01010000
-//!   - 也兼容 CV32E40X 风格：0x20000000 写 123456789 = PASS / 1 = FAIL，
-//!     0x10000000 写字符
-//! 通过/失败以 `RVCP-SUMMARY: TEST PASSED|FAILED - Test File "<name>"` 输出，
-//! 退出码 0/1，可直接被官方 run_tests.py 判分。
+//! `--tohost` 指向一个 32 位字：写 1 表示 PASS，写其他非 0 值表示 FAIL。
+//! 退出码 0/1 供脚本判定。
 
-use std::path::Path;
 use std::process::ExitCode;
 
 use weas_sim::elf::Elf32;
 use weas_sim::machine::Machine;
-
-const ALT_HALT_ADDR: u32 = 0x2000_0000;
-const ALT_PASS_MAGIC: u32 = 123_456_789;
-const ALT_FAIL_MAGIC: u32 = 1;
-const ALT_CONSOLE_ADDR: u32 = 0x1000_0000;
-const HTIF_CONSOLE_TAG: u32 = 0x0101_0000;
 
 fn parse_u32(s: &str) -> u32 {
     let s = s.trim();
@@ -44,7 +31,6 @@ struct Args {
     max_steps: u64,
     dump: bool,
     dump_mem: Option<(u32, u32)>,
-    arch_test: bool,
 }
 
 fn parse_args() -> Args {
@@ -57,7 +43,6 @@ fn parse_args() -> Args {
         max_steps: 1_000_000,
         dump: false,
         dump_mem: None,
-        arch_test: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -71,7 +56,6 @@ fn parse_args() -> Args {
                 a.max_steps = it.next().and_then(|s| s.parse().ok()).unwrap_or(1_000_000)
             }
             "--dump" => a.dump = true,
-            "--arch-test" => a.arch_test = true,
             "--dump-mem" => {
                 let addr = parse_u32(&it.next().unwrap_or_default());
                 let len = parse_u32(&it.next().unwrap_or_default());
@@ -79,7 +63,7 @@ fn parse_args() -> Args {
             }
             "-h" | "--help" => {
                 println!(
-                    "weas-sim --kernel PATH (--elf PATH | --bin PATH [--bin-addr ADDR])\n         [--tohost ADDR] [--max-steps N] [--arch-test] [--dump] [--dump-mem ADDR LEN]"
+                    "weas-sim --kernel PATH (--elf PATH | --bin PATH [--bin-addr ADDR])\n         [--tohost ADDR] [--max-steps N] [--dump] [--dump-mem ADDR LEN]"
                 );
                 std::process::exit(0);
             }
@@ -90,19 +74,6 @@ fn parse_args() -> Args {
         }
     }
     a
-}
-
-fn test_name(args: &Args) -> String {
-    let p = args
-        .elf
-        .as_deref()
-        .or(args.bin.as_deref())
-        .unwrap_or("unknown");
-    Path::new(p)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(p)
-        .to_string()
 }
 
 fn main() -> ExitCode {
@@ -167,10 +138,6 @@ fn main() -> ExitCode {
     let mut halted = false;
     let mut last_pc = u32::MAX;
     let mut stuck = 0;
-    let mut console = String::new();
-    let mut last_htif: Option<(u32, u32)> = None;
-    let mut last_alt_char: u8 = 0;
-    let mut alt_halt: Option<u32> = None;
 
     while steps < args.max_steps {
         if let Err(e) = machine.step() {
@@ -180,36 +147,7 @@ fn main() -> ExitCode {
         steps += 1;
 
         if let Some(t) = tohost {
-            let lo = machine.mem_read_u32(t);
-            let hi = machine.mem_read_u32(t.wrapping_add(4));
-            if args.arch_test {
-                // ACT4 的终止码固定为 1(PASS)/3(FAIL)；其余低字写入是 HTIF 控制台字符。
-                if lo == 1 || lo == 3 {
-                    halted = true;
-                    break;
-                }
-                if hi == HTIF_CONSOLE_TAG
-                    && lo != 0
-                    && last_htif != Some((lo, hi))
-                {
-                    console.push((lo & 0xFF) as u8 as char);
-                    last_htif = Some((lo, hi));
-                }
-            } else if lo != 0 {
-                halted = true;
-                break;
-            }
-        }
-
-        if args.arch_test {
-            let c = (machine.mem_read_u32(ALT_CONSOLE_ADDR) & 0xFF) as u8;
-            if c != 0 && c != last_alt_char {
-                console.push(c as char);
-                last_alt_char = c;
-            }
-            let h = machine.mem_read_u32(ALT_HALT_ADDR);
-            if h == ALT_PASS_MAGIC || h == ALT_FAIL_MAGIC {
-                alt_halt = Some(h);
+            if machine.mem_read_u32(t) != 0 {
                 halted = true;
                 break;
             }
@@ -226,24 +164,10 @@ fn main() -> ExitCode {
         }
     }
 
-    let pass = if args.arch_test {
-        if let Some(h) = alt_halt {
-            h == ALT_PASS_MAGIC
-        } else if let Some(t) = tohost {
-            machine.mem_read_u32(t) == 1
-        } else {
-            false
-        }
-    } else {
-        match (halted, tohost) {
-            (true, Some(t)) => machine.mem_read_u32(t) == 1,
-            _ => true,
-        }
+    let pass = match (halted, tohost) {
+        (true, Some(t)) => machine.mem_read_u32(t) == 1,
+        _ => true,
     };
-
-    if !console.is_empty() {
-        print!("{console}");
-    }
 
     println!(
         "stopped after {steps} steps, pc=0x{:08X}",
@@ -254,14 +178,6 @@ fn main() -> ExitCode {
         println!("tohost=0x{code:08X} -> {}", if pass { "PASS" } else { "FAIL" });
     } else if steps >= args.max_steps {
         println!("reached max-steps (no tohost signal)");
-    }
-
-    if args.arch_test {
-        println!(
-            "RVCP-SUMMARY: TEST {} - Test File \"{}\"",
-            if pass { "PASSED" } else { "FAILED" },
-            test_name(&args)
-        );
     }
 
     if args.dump {
