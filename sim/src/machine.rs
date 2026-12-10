@@ -316,7 +316,20 @@ impl Machine {
         }
         g.set("Csr", csr_tbl)?;
 
-        // Load the Lua kernel.
+        // Load the Lua kernel. Let `require("kernel.common")` resolve next to
+        // the chosen kernel file regardless of the process working directory.
+        let package: Table = g.get("package")?;
+        let old_path: String = package.get("path").unwrap_or_default();
+        let kernel_dir = kernel_path
+            .as_ref()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut new_path = kernel_dir.join("?.lua").to_string_lossy().replace('\\', "/");
+        new_path.push(';');
+        new_path.push_str(&old_path);
+        package.set("path", new_path)?;
+
         let src = std::fs::read_to_string(kernel_path.as_ref())
             .map_err(|e| mlua::Error::RuntimeError(format!("cannot read kernel: {e}")))?;
         lua.load(&src).exec()?;

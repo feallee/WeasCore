@@ -29,232 +29,26 @@ profile{
 api_version("1.0")
 
 -- ============================================================================
--- 基础工具
+-- 共用基础设施（kernel/common.lua）
 -- ============================================================================
 
-local M32 = 0xFFFFFFFF
+local common = require("common")
+local bits = common.bits32()
 
--- LuaJIT (Lua 5.1) has no bitwise operator syntax; use its bit library.
-local bit_band, bit_bor, bit_bxor, bit_bnot = bit.band, bit.bor, bit.bxor, bit.bnot
-local bit_lshift, bit_rshift = bit.lshift, bit.rshift
-
-local function u32(x)
-  x = x % 0x100000000
-  return x
-end
-local function tobits(x)
-  x = x % 0x100000000
-  if x >= 0x80000000 then x = x - 0x100000000 end
-  return x
-end
-local function BAND(a, b) return u32(bit_band(tobits(a), tobits(b))) end
-local function BOR(a, b) return u32(bit_bor(tobits(a), tobits(b))) end
-local function BXOR(a, b) return u32(bit_bxor(tobits(a), tobits(b))) end
-local function BNOT(a) return u32(bit_bnot(tobits(a))) end
-local function LSHIFT(a, n)
-  if n >= 32 then return 0 end
-  return u32(bit_lshift(tobits(a), n))
-end
-local function RSHIFT(a, n)
-  if n >= 32 then return 0 end
-  return u32(bit_rshift(tobits(a), n))
-end
-
--- (a * b) mod 2^32，16 位分块避免 double 丢失 64 位乘积低位
-local function mul32(a, b)
-  local a0, a1 = a % 0x10000, math.floor(a / 0x10000)
-  local b0, b1 = b % 0x10000, math.floor(b / 0x10000)
-  local mid = (a1 * b0 + a0 * b1) % 0x10000
-  return BAND(a0 * b0 + mid * 0x10000, M32)
-end
+local M32 = bits.mask
+local BAND, BOR, BXOR, BNOT = bits.band, bits.bor, bits.bxor, bits.bnot
+local LSHIFT, RSHIFT = bits.lshift, bits.rshift
+local sext, signed, sra = bits.sext, bits.signed, bits.sra
+local mul32, mulhu, mulh, mulhsu = bits.mul, bits.mulhu, bits.mulh, bits.mulhsu
+local idiv, idivu, irem, iremu = bits.idiv, bits.idivu, bits.irem, bits.iremu
 
 local function rd(i) return i == 0 and 0 or BAND(X[i], M32) end
 local function wr(i, v) if i ~= 0 then X[i] = BAND(v, M32) end end
 
-local function sext(v, bits)
-  local m = LSHIFT(1, bits - 1)
-  v = BAND(v, LSHIFT(1, bits) - 1)
-  if BAND(v, m) ~= 0 then return BAND(BOR(v, BNOT(LSHIFT(1, bits) - 1)), M32) end
-  return v
-end
-
-local function signed(v)
-  return BAND(v, 0x80000000) ~= 0 and (v - 0x100000000) or v
-end
-
--- LuaJIT 的 RSHIFT 是逻辑右移，算术右移需手动补符号位
-local function sra(v, n)
-  n = BAND(n, 31)
-  if n == 0 then return BAND(v, M32) end
-  if BAND(v, 0x80000000) ~= 0 then
-    return BAND(BOR(RSHIFT(v, n), LSHIFT(M32, 32 - n)), M32)
-  end
-  return BAND(RSHIFT(v, n), M32)
-end
-
--- M 扩展辅助：16 位分块做 32×32→64 乘法，避免依赖 64 位移位
--- （Lua 5.3 标准与部分嵌入式实现的移位宽度不一致）
-local function mulhu(a, b)
-  local a0, a1 = a % 0x10000, math.floor(a / 0x10000)
-  local b0, b1 = b % 0x10000, math.floor(b / 0x10000)
-  local p00, p01 = a0 * b0, a0 * b1
-  local p10, p11 = a1 * b0, a1 * b1
-  local mid = math.floor(p00 / 0x10000) + (p01 % 0x10000) + (p10 % 0x10000)
-  return BAND(p11 + math.floor(p01 / 0x10000) + math.floor(p10 / 0x10000)
-          + math.floor(mid / 0x10000), M32)
-end
-
-local function mulh(a, b)
-  local hi = mulhu(a, b)
-  if signed(a) < 0 then hi = BAND(hi - b, M32) end
-  if signed(b) < 0 then hi = BAND(hi - a, M32) end
-  return hi
-end
-
-local function mulhsu(a, b)
-  local hi = mulhu(a, b)
-  if signed(a) < 0 then hi = BAND(hi - b, M32) end
-  return hi
-end
-
--- 向零截断的有符号商；除零与 INT_MIN/-1 溢出由调用方处理
-local function idivq(sa, sb)
-  local q = math.floor(sa / sb)
-  if (sa % sb) ~= 0 and ((sa < 0) ~= (sb < 0)) then q = q + 1 end
-  return q
-end
-
-local function idiv(a, b)
-  if b == 0 then return M32 end                          -- x/0 = -1
-  local sa, sb = signed(a), signed(b)
-  if sa == -0x80000000 and sb == -1 then return 0x80000000 end  -- 溢出饱和
-  return BAND(idivq(sa, sb), M32)
-end
-
-local function idivu(a, b)
-  if b == 0 then return M32 end
-  return math.floor(a / b)
-end
-
-local function irem(a, b)
-  if b == 0 then return a end                            -- x%0 = x
-  local sa, sb = signed(a), signed(b)
-  if sa == -0x80000000 and sb == -1 then return 0 end
-  return BAND(sa - mul32(idivq(sa, sb), sb), M32)
-end
-
-local function iremu(a, b)
-  if b == 0 then return a end
-  return a % b
-end
-
-local function field(word, hi, lo)
-  return BAND(RSHIFT(word, lo), LSHIFT(1, hi - lo + 1) - 1)
-end
-
--- 字段规格 -> 预编译的描述
---   {hi, lo}                      连续片段
---   {{h1,l1},{h2,l2}, signed=..}  多段拼接（高位在前）
---   add = 8                       提取后加偏移（压缩指令的 x8..x15）
-local function compile(f)
-  local out = {}
-  if not f then return out end
-  for name, spec in pairs(f) do
-    local segs, extra
-    if type(spec[1]) == "table" then segs, extra = spec, spec
-    else segs, extra = { spec }, spec end
-    local list = {}
-    for i = 1, #segs do list[i] = segs[i] end
-    out[#out + 1] = {
-      name   = name,
-      segs   = list,
-      signed = extra.signed == true,
-      shift  = extra.shift,
-      add    = extra.add,
-    }
-  end
-  return out
-end
-
-local function decode(ins, word)
-  local f = {}
-  local defs = ins.fields
-  for i = 1, #defs do
-    local d = defs[i]
-    local v, total = 0, 0
-    for j = 1, #d.segs do
-      local s = d.segs[j]
-      local w = s[1] - s[2] + 1
-      v = BOR(LSHIFT(v, w), field(word, s[1], s[2]))
-      total = total + w
-    end
-    if d.signed then v = sext(v, total) end
-    if d.shift then v = BAND(LSHIFT(v, d.shift), M32) end
-    if d.add then v = v + d.add end
-    f[d.name] = v
-  end
-  return f
-end
-
--- ============================================================================
--- 指令注册（按 opcode 建索引，同类内线性匹配）
--- 加载期自动校验：重复名 / 重复编码 / 字段位越界 / exec 类型
--- ============================================================================
-
-local by32, by16 = {}, {}
-local seen_name, seen_enc = {}, {}
-local insn_count = 0
-
-local function insn(t)
-  local name = t.name
-  assert(type(name) == "string" and name ~= "", "insn: missing name")
-  assert(not seen_name[name], "duplicate insn name: " .. name)
-  assert(type(t.exec) == "function", name .. ": exec must be a function")
-
-  local len = t.len or 32
-  assert(len == 16 or len == 32, name .. ": len must be 16 or 32")
-  local hi_mask = LSHIFT(1, len) - 1
-  assert(t.match and t.mask, name .. ": missing match/mask")
-  assert(BAND(t.match, hi_mask) == t.match, name .. ": match out of range")
-  assert(BAND(t.mask, hi_mask) == t.mask, name .. ": mask out of range")
-  assert(BAND(BAND(t.match, BNOT(t.mask)), hi_mask) == 0, name .. ": match has bits outside mask")
-
-  local enc_key = tostring(len) .. ":" .. string.format("%X/%X", t.match, t.mask)
-  assert(not seen_enc[enc_key], "duplicate encoding: " .. name)
-  seen_enc[enc_key] = name
-
-  if t.vars then
-    for fname, spec in pairs(t.vars) do
-      local segs = type(spec[1]) == "table" and spec or { spec }
-      for _, sg in ipairs(segs) do
-        assert(type(sg) == "table" and #sg >= 2, name .. "." .. fname .. ": bad segment")
-        assert(sg[1] >= sg[2] and sg[1] <= len - 1 and sg[2] >= 0,
-          name .. "." .. fname .. ": bit range out of bounds")
-      end
-    end
-  end
-
-  seen_name[name] = true
-  insn_count = insn_count + 1
-
-  local ins = { name = name, value = t.match, mask = t.mask, len = len,
-                fields = compile(t.vars), exec = t.exec,
-                jumps = t.jumps == true }
-  local list
-  if len == 16 then
-    local key = BAND(t.match, 3) * 8 + BAND(RSHIFT(t.match, 13), 7)
-    by16[key] = by16[key] or {}
-    list = by16[key]
-  else
-    list = by32[BAND(t.match, 0x7F)] or {}
-    by32[BAND(t.match, 0x7F)] = list
-  end
-  list[#list + 1] = ins
-end
-
--- 查询：isa_count() / isa_has(name) 供宿主做 profile 一致性校验
-function isa_count() return insn_count end
-function isa_has(name) return seen_name[name] == true end
+local reg = common.registry(bits)
+local insn = reg.insn
+local decode = reg.decode
+reg.install()
 
 -- 常用字段组（复用模板；新增指令优先复用，特殊字段直接写在 vars 里）
 
@@ -1029,44 +823,7 @@ insn{
 }
 
 -- ============================================================================
--- 执行入口
+-- 执行入口（由 kernel/common.lua 提供）
 -- ============================================================================
 
--- 取指：从 pc 读指令，按低位前缀判长（16 / 32 位）
--- 对齐：C 扩展下 IALIGN=16，指令仅需 2 字节对齐；32 位指令可落在任意
---       2 字节边界（可紧跟 16 位指令之后），PC 为奇数才 raise(0)
--- 访存故障由 Mem:read 抛出（宿主负责翻译成 instruction access fault）
-local function fetch()
-  if BAND(pc, 1) ~= 0 then raise(0) end
-  local lo = BAND(Mem:read(2, pc), 0xFFFF)
-  if BAND(lo, 3) ~= 3 then return lo, 2 end
-  local hi = BAND(Mem:read(2, pc + 2), 0xFFFF)
-  return BAND(BOR(lo, LSHIFT(hi, 16)), M32), 4
-end
-
--- step()  取指 + 译码 + 执行 + 推进 PC（唯一入口，宿主循环调用）
-function step()
-  local word, len = fetch()
-
-  local list, w
-  if len == 2 then
-    w = BAND(word, 0xFFFF)
-    list = by16[BAND(w, 3) * 8 + BAND(RSHIFT(w, 13), 7)]
-  else
-    w = word
-    list = by32[BAND(word, 0x7F)]
-  end
-
-  if list then
-    for i = 1, #list do
-      local ins = list[i]
-      if BAND(w, ins.mask) == ins.value then
-        ins.exec(decode(ins, w))
-        if not ins.jumps then set_pc(pc + len) end
-        return
-      end
-    end
-  end
-
-  raise(2)   -- illegal instruction
-end
+reg.install_step()
