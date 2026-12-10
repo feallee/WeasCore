@@ -41,7 +41,7 @@ local function rd(i) return i == 0 and 0 or norm(X[i]) end
 local function wr(i, v) if i ~= 0 then X[i] = norm(v) end end
 
 local function csr_write(n, v)
-  Csr:write(n, v, bits.low4(v))
+  Csr:write(n, v, bits.low32(v))
 end
 
 -- riscv-angel 的 RV64 实现把 PC 当作 32 位值做 LUI/AUIPC/JAL/JALR 运算，
@@ -196,7 +196,7 @@ local AMO = { xs2 = {24,20}, xs1 = {19,15}, xd = {11,7} }
 local function amo(name, funct5, width, op)
   local f3 = width == 8 and 3 or 2
   local match = BOR(LSHIFT(funct5, 27), BOR(LSHIFT(f3, 12), 0x2F))
-  local mask = BOR(0xF8000000, BOR(LSHIFT(f3, 12), 0x7F))
+  local mask = BOR(0xF8000000, BOR(LSHIFT(7, 12), 0x7F))
   insn{
     name=name, match=match, mask=mask, vars=AMO,
     exec=function(f)
@@ -232,9 +232,15 @@ local function load(name, match, width, signed)
   insn{
     name=name, match=match, mask=0x0000707F, vars=I,
     exec=function(f)
-      local v = Mem:read(width, BADD(rd(f.xs1), f.imm))
-      if signed then v = SEXT(v, width * 8) end
-      wr(f.xd, v)
+      local addr = BADD(rd(f.xs1), f.imm)
+      if width == 8 then
+        local lo, hi = Mem:words64(addr)
+        wr(f.xd, bits.pack(lo, hi))
+      else
+        local v = Mem:read(width, addr)
+        if signed then v = SEXT(v, width * 8) end
+        wr(f.xd, v)
+      end
     end,
   }
 end

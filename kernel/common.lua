@@ -148,11 +148,13 @@ function M.bits64()
   local bit_band, bit_bor, bit_bxor, bit_bnot = bit.band, bit.bor, bit.bxor, bit.bnot
   local bit_lshift, bit_rshift = bit.lshift, bit.rshift
   local B = { xlen = 64, mask = -1, sign = 0x8000000000000000 }
-  local low4 = {}
+  local low32 = {}
 
   local function u32(x) return x % 0x100000000 end
 
   local function words(x)
+    local lo = low32[x]
+    if lo then return lo, math.floor(x / 0x100000000) % 0x100000000 end
     return x % 0x100000000, math.floor(x / 0x100000000) % 0x100000000
   end
 
@@ -162,12 +164,13 @@ function M.bits64()
     if hi >= 0x80000000 then hi = hi - 0x100000000 end
     local v = hi * 0x100000000 + lo
     if v >= 0x20000000000000 or v <= -0x20000000000000 then
-      low4[v] = lo % 16
+      low32[v] = lo
     end
     return v
   end
 
-  function B.low4(v) return low4[v] end
+  function B.low32(v) return low32[v] end
+  function B.pack(lo, hi) return pack(lo, hi) end
 
   local function mul32(a, b)
     local a0, a1 = a % 0x10000, math.floor(a / 0x10000)

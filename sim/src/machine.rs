@@ -310,11 +310,13 @@ impl Inner {
             return Ok(addr & M32 as u64);
         }
         let vaddr = addr & M64;
-        let vpn = vaddr >> 13;
+        // riscv-angel keys both TLBs by the low 32-bit VPN and ignores any
+        // garbage above bit 31. The page-table walk itself uses full vaddr.
+        let vpn32 = ((vaddr as u32) >> 13) as u64;
         let pte = match access {
             Access::Exec => {
-                let i = (vpn & 3) as usize;
-                if self.itlb_tag[i] == vpn {
+                let i = (vpn32 & 3) as usize;
+                if self.itlb_tag[i] == vpn32 {
                     self.itlb[i] as u64
                 } else {
                     let p = self.legacy_walk(vaddr);
@@ -322,13 +324,13 @@ impl Inner {
                         return Err(cause);
                     }
                     self.itlb[i] = p as u32;
-                    self.itlb_tag[i] = vpn;
+                    self.itlb_tag[i] = vpn32;
                     p
                 }
             }
             Access::Load | Access::Store => {
-                let i = (vpn & (LEGACY_TLB_SIZE as u64 - 1)) as usize;
-                if self.tlb_tag[i] == vpn {
+                let i = (vpn32 & (LEGACY_TLB_SIZE as u64 - 1)) as usize;
+                if self.tlb_tag[i] == vpn32 {
                     self.tlb[i] as u64
                 } else {
                     let p = self.legacy_walk(vaddr);
@@ -336,7 +338,7 @@ impl Inner {
                         return Err(cause);
                     }
                     self.tlb[i] = p as u32;
-                    self.tlb_tag[i] = vpn;
+                    self.tlb_tag[i] = vpn32;
                     p
                 }
             }
@@ -543,6 +545,27 @@ impl Machine {
             let inner = inner.clone();
             let xlen_cell = xlen_cell.clone();
             mem_tbl.set(
+                "words64",
+                lua.create_function(
+                    move |_, (_t, addr): (Table, i64)| -> LuaResult<(i64, i64)> {
+                        let mut inner = inner.borrow_mut();
+                        let m = if xlen_cell.get() == XLEN64 { M64 } else { M32 as u64 };
+                        let a = (addr as u64) & m;
+                        match inner.mem_read(8, a, Access::Load) {
+                            Ok(v) => Ok(((v & 0xFFFF_FFFF) as i64, ((v >> 32) & 0xFFFF_FFFF) as i64)),
+                            Err(cause) => {
+                                inner.trap = Some((cause, a));
+                                Err(trap_error())
+                            }
+                        }
+                    },
+                )?,
+            )?;
+        }
+        {
+            let inner = inner.clone();
+            let xlen_cell = xlen_cell.clone();
+            mem_tbl.set(
                 "write",
                 lua.create_function(
                     move |_, (_t, width, addr, value, kind): (Table, i64, i64, i64, Option<String>)| -> LuaResult<()> {
@@ -595,16 +618,12 @@ impl Machine {
             let inner = inner.clone();
             csr_tbl.set(
                 "write",
-                lua.create_function(move |_, (_t, n, v, low4): (Table, i64, i64, Option<i64>)| -> LuaResult<()> {
+                lua.create_function(move |_, (_t, n, v, low32): (Table, i64, i64, Option<i64>)| -> LuaResult<()> {
                     let mut raw = v as u64;
                     if n == L_TOHOST as i64 {
-                        if let Some(l) = low4 {
+                        if let Some(l) = low32 {
                             if raw >= (1u64 << 53) {
-                                let nibble = l as u64 & 0xF;
-                                raw = (raw & !0xF) | nibble;
-                                if nibble >= 8 {
-                                    raw = raw.wrapping_sub(0x10);
-                                }
+                                raw = (raw & !0xFFFF_FFFF) | (l as u64 & 0xFFFF_FFFF);
                             }
                         }
                     }
@@ -740,7 +759,10 @@ impl Machine {
     }
 
     fn handle_legacy_trap(&mut self, cause: u64, tval: u64) {
-        let m = M32 as u64;
+        // STATUS/CAUSE are 32-bit in the angel ABI, but EPC/BADVADDR/PC are
+        // sign-extended 64-bit addresses; truncating them loses the high half.
+        let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
+        let sm = M32 as u64;
         let mut inner = self.inner.borrow_mut();
         let status = inner.csr_get(L_STATUS);
         let mut s = status & !(SR_S | SR_PS | SR_EI | SR_PEI);
@@ -751,9 +773,9 @@ impl Machine {
             s |= SR_PEI;
         }
         s |= SR_S;
-        inner.csr.insert(L_STATUS, s & m);
+        inner.csr.insert(L_STATUS, s & sm);
         inner.csr.insert(L_EPC, self.pc & m);
-        inner.csr.insert(L_CAUSE, cause & M64);
+        inner.csr.insert(L_CAUSE, cause & sm);
         if matches!(cause, 8..=11) {
             inner.csr.insert(L_BADVADDR, tval & m);
         }

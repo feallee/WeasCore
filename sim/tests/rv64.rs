@@ -44,6 +44,19 @@ fn angel_legacy_csr_and_htif() {
 }
 
 #[test]
+fn amoand_d_clears_64bit_bit() {
+    let mut m = machine();
+    m.mem_write_bytes64(0x100, &u64::MAX.to_le_bytes());
+    m.set_reg64(1, 0x100);
+    m.set_reg64(2, 0xFFFF_0000);
+    // amoand.d x3, x2, 0(x1)
+    m.mem_write_bytes(0, &[0xAF, 0xB1, 0x20, 0x60]);
+    m.step().unwrap();
+    assert_eq!(m.get_reg64(3), u64::MAX);
+    assert_eq!(m.mem_read_u64(0x100), 0x0000_0000_FFFF_0000);
+}
+
+#[test]
 fn elf64_loads_and_runs() {
     let mut b = vec![0u8; 124];
     b[0..4].copy_from_slice(b"\x7fELF");
