@@ -48,6 +48,9 @@ function M.bits32()
     return u(bit_rshift(tobits(a), n))
   end
 
+  function B.add(a, b) return u(a + b) end
+  function B.sub(a, b) return u(a - b) end
+
   -- (a * b) mod 2^32，16 位分块避免 double 丢失 64 位乘积低位
   function B.mul(a, b)
     local a0, a1 = a % 0x10000, math.floor(a / 0x10000)
@@ -137,6 +140,168 @@ end
 -- ---------------------------------------------------------------------------
 -- Bit-field extraction
 -- ---------------------------------------------------------------------------
+-- ---------------------------------------------------------------------------
+-- 64-bit arithmetic on LuaJIT doubles, represented as signed 64-bit values.
+-- All bit ops split into 32-bit halves so no precision is lost.
+-- ---------------------------------------------------------------------------
+function M.bits64()
+  local bit_band, bit_bor, bit_bxor, bit_bnot = bit.band, bit.bor, bit.bxor, bit.bnot
+  local bit_lshift, bit_rshift = bit.lshift, bit.rshift
+  local B = { xlen = 64, mask = -1, sign = 0x8000000000000000 }
+
+  local function u32(x) return x % 0x100000000 end
+
+  local function words(x)
+    return x % 0x100000000, math.floor(x / 0x100000000) % 0x100000000
+  end
+
+  local function pack(lo, hi)
+    lo = u32(lo)
+    hi = u32(hi)
+    if hi >= 0x80000000 then hi = hi - 0x100000000 end
+    return hi * 0x100000000 + lo
+  end
+
+  local function mul32(a, b)
+    local a0, a1 = a % 0x10000, math.floor(a / 0x10000)
+    local b0, b1 = b % 0x10000, math.floor(b / 0x10000)
+    local p00, p01 = a0 * b0, a0 * b1
+    local p10, p11 = a1 * b0, a1 * b1
+    local mid = math.floor(p00 / 0x10000) + (p01 % 0x10000) + (p10 % 0x10000)
+    local lo = (p00 % 0x10000) + (mid % 0x10000) * 0x10000
+    local hi = p11 + math.floor(p01 / 0x10000) + math.floor(p10 / 0x10000)
+      + math.floor(mid / 0x10000)
+    return u32(lo), u32(hi)
+  end
+
+  function B.band(a, b)
+    local al, ah = words(a)
+    local bl, bh = words(b)
+    return pack(u32(bit_band(al, bl)), u32(bit_band(ah, bh)))
+  end
+  function B.bor(a, b)
+    local al, ah = words(a)
+    local bl, bh = words(b)
+    return pack(u32(bit_bor(al, bl)), u32(bit_bor(ah, bh)))
+  end
+  function B.bxor(a, b)
+    local al, ah = words(a)
+    local bl, bh = words(b)
+    return pack(u32(bit_bxor(al, bl)), u32(bit_bxor(ah, bh)))
+  end
+  function B.bnot(a)
+    local lo, hi = words(a)
+    return pack(u32(bit_bnot(lo)), u32(bit_bnot(hi)))
+  end
+
+  function B.add(a, b)
+    local al, ah = words(a)
+    local bl, bh = words(b)
+    local lo = al + bl
+    return pack(lo % 0x100000000, ah + bh + math.floor(lo / 0x100000000))
+  end
+  function B.neg(a) return B.add(B.bnot(a), 1) end
+  function B.sub(a, b) return B.add(a, B.neg(b)) end
+
+  function B.lshift(a, n)
+    n = n % 64
+    if n == 0 then return a end
+    local lo, hi = words(a)
+    if n < 32 then
+      return pack(
+        u32(bit_lshift(lo, n)),
+        u32(bit_bor(bit_lshift(hi, n), bit_rshift(lo, 32 - n)))
+      )
+    end
+    return pack(0, u32(bit_lshift(lo, n - 32)))
+  end
+
+  function B.rshift(a, n)
+    n = n % 64
+    if n == 0 then return a end
+    local lo, hi = words(a)
+    if n < 32 then
+      return pack(
+        u32(bit_bor(bit_rshift(lo, n), bit_lshift(hi, 32 - n))),
+        u32(bit_rshift(hi, n))
+      )
+    end
+    return pack(u32(bit_rshift(hi, n - 32)), 0)
+  end
+
+  function B.sra(a, n)
+    n = n % 64
+    if n == 0 then return a end
+    local _, hi = words(a)
+    local r = B.rshift(a, n)
+    if hi >= 0x80000000 then
+      return B.bor(r, B.bnot(B.rshift(-1, n)))
+    end
+    return r
+  end
+
+  function B.sext(v, bits)
+    if bits >= 64 then return v end
+    local m = B.lshift(1, bits - 1)
+    v = B.band(v, B.lshift(1, bits) - 1)
+    if B.band(v, m) ~= 0 then
+      return B.bor(v, B.bnot(B.lshift(1, bits) - 1))
+    end
+    return v
+  end
+
+  function B.signed(v)
+    local lo, hi = words(v)
+    if hi >= 0x80000000 then hi = hi - 0x100000000 end
+    return hi * 0x100000000 + lo
+  end
+
+  function B.ult(a, b)
+    local al, ah = words(a)
+    local bl, bh = words(b)
+    if ah ~= bh then return ah < bh end
+    return al < bl
+  end
+
+  function B.slt(a, b) return B.signed(a) < B.signed(b) end
+
+  function B.mul(a, b)
+    local al, ah = words(a)
+    local bl, bh = words(b)
+    local lo, hi = mul32(al, bl)
+    local l1 = mul32(al, bh)
+    local l2 = mul32(ah, bl)
+    return pack(lo, hi + l1 + l2)
+  end
+
+  local function mul128(a, b)
+    local al, ah = words(a)
+    local bl, bh = words(b)
+    local lo00, hi00 = mul32(al, bl)
+    local lo01, hi01 = mul32(al, bh)
+    local lo10, hi10 = mul32(ah, bl)
+    local _, hi11 = mul32(ah, bh)
+    local mid = hi00 + lo01 + lo10
+    return pack(mid % 0x100000000,
+      hi11 + hi01 + hi10 + math.floor(mid / 0x100000000))
+  end
+
+  function B.mulhu(a, b) return mul128(a, b) end
+  function B.mulh(a, b)
+    local hi = B.mulhu(a, b)
+    if B.slt(a, 0) then hi = B.sub(hi, b) end
+    if B.slt(b, 0) then hi = B.sub(hi, a) end
+    return hi
+  end
+  function B.mulhsu(a, b)
+    local hi = B.mulhu(a, b)
+    if B.slt(a, 0) then hi = B.sub(hi, b) end
+    return hi
+  end
+
+  return B
+end
+
 function M.field(B, word, hi, lo)
   return B.band(B.rshift(word, lo), B.lshift(1, hi - lo + 1) - 1)
 end
@@ -149,7 +314,7 @@ function M.fetch(B)
     if B.band(pc, 1) ~= 0 then raise(0) end
     local lo = B.band(Mem:read(2, pc), 0xFFFF)
     if B.band(lo, 3) ~= 3 then return lo, 2 end
-    local hi = B.band(Mem:read(2, pc + 2), 0xFFFF)
+    local hi = B.band(Mem:read(2, B.add(pc, 2)), 0xFFFF)
     return B.band(B.bor(lo, B.lshift(hi, 16)), B.mask), 4
   end
 end
@@ -270,7 +435,7 @@ function M.registry(B)
         local ins = list[i]
         if B.band(w, ins.mask) == ins.value then
           ins.exec(reg.decode(ins, w))
-          if not ins.jumps then set_pc(pc + len) end
+          if not ins.jumps then set_pc(B.add(pc, len)) end
           return
         end
       end

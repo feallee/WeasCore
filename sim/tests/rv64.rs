@@ -1,0 +1,62 @@
+//! RV64 基础设施验证：64 位宿主状态、RV64 内核与 ELF64 加载。
+
+use weas_sim::elf::{elf_class, Elf64};
+use weas_sim::machine::Machine;
+
+const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../kernel/rv64imac.lua");
+
+fn machine() -> Machine {
+    Machine::with_mem_size(KERNEL, 1 << 20).expect("load rv64 kernel")
+}
+
+#[test]
+fn rv64_profile_and_addi() {
+    let mut m = machine();
+    assert_eq!(m.xlen(), 64);
+    // addi x2, x0, 96
+    m.mem_write_bytes(0, &[0x13, 0x01, 0x00, 0x06]);
+    m.step().unwrap();
+    assert_eq!(m.get_reg64(2), 96);
+    assert_eq!(m.pc64(), 4);
+}
+
+#[test]
+fn rv64_roundtrip_high_address() {
+    let mut m = machine();
+    m.set_pc64(0);
+    m.set_reg64(1, 0xFFFF_FFFF_8000_0000);
+    assert_eq!(m.get_reg64(1), 0xFFFF_FFFF_8000_0000);
+    // jalr x0, 0(x1)
+    m.mem_write_bytes(0, &[0x67, 0x80, 0x00, 0x00]);
+    m.step().unwrap();
+    assert_eq!(m.pc64(), 0xFFFF_FFFF_8000_0000);
+}
+
+#[test]
+fn elf64_loads_and_runs() {
+    let mut b = vec![0u8; 124];
+    b[0..4].copy_from_slice(b"\x7fELF");
+    b[4] = 2; // ELF64
+    b[5] = 1; // little-endian
+    b[18..20].copy_from_slice(&243u16.to_le_bytes()); // EM_RISCV
+    b[24..32].copy_from_slice(&0u64.to_le_bytes()); // entry
+    b[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    b[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    b[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    b[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    b[72..80].copy_from_slice(&120u64.to_le_bytes()); // p_offset
+    b[96..104].copy_from_slice(&4u64.to_le_bytes()); // p_filesz
+    b[104..112].copy_from_slice(&4u64.to_le_bytes()); // p_memsz
+    b[120..124].copy_from_slice(&[0x13, 0x01, 0x00, 0x06]);
+
+    assert_eq!(elf_class(&b).unwrap(), 64);
+    let elf = Elf64::parse(&b).expect("parse synthetic ELF64");
+    assert_eq!(elf.entry, 0);
+    assert_eq!(elf.segments.len(), 1);
+
+    let mut m = machine();
+    elf.load(&mut m);
+    m.step().unwrap();
+    assert_eq!(m.get_reg64(2), 96);
+    assert_eq!(m.pc64(), 4);
+}
