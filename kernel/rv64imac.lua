@@ -35,13 +35,39 @@ reg.install()
 
 local LEGACY = true
 
+XLO, XHI = {}, {}
+
 local function norm(v) return v end
 local function sext32(v) return SEXT(v, 32) end
-local function rd(i) return i == 0 and 0 or norm(X[i]) end
-local function wr(i, v) if i ~= 0 then X[i] = norm(v) end end
+local function rd(i)
+  if i == 0 then return 0 end
+  if XLO[i] then return bits.pack(XLO[i], XHI[i]) end
+  return norm(X[i])
+end
+local function wr(i, v)
+  if i == 0 then return end
+  X[i] = norm(v)
+  XLO[i], XHI[i] = bits.lohi(v)
+end
+
+local function csr_read(n)
+  local lo, hi = Csr:words64(n)
+  return bits.pack(lo, hi)
+end
 
 local function csr_write(n, v)
-  Csr:write(n, v, bits.low32(v))
+  Csr:write(n, bits.tonum(v), bits.low32(v))
+end
+
+local reservation = nil
+local function store_mem(width, addr, v)
+  reservation = nil
+  if width == 8 then
+    local lo, hi = bits.lohi(v)
+    Mem:write64(addr, lo, hi)
+  else
+    Mem:write(width, addr, bits.tonum(v))
+  end
 end
 
 -- riscv-angel 的 RV64 实现把 PC 当作 32 位值做 LUI/AUIPC/JAL/JALR 运算，
@@ -96,8 +122,9 @@ end
 
 local function idivu(a, b)
   if b == 0 then return -1 end
-  local ua = a < 0 and a + 0x10000000000000000 or a
-  local ub = b < 0 and b + 0x10000000000000000 or b
+  local ua, ub = bits.tonum(a), bits.tonum(b)
+  if ua < 0 then ua = ua + 0x10000000000000000 end
+  if ub < 0 then ub = ub + 0x10000000000000000 end
   return norm(math.floor(ua / ub))
 end
 
@@ -201,13 +228,19 @@ local function amo(name, funct5, width, op)
     name=name, match=match, mask=mask, vars=AMO,
     exec=function(f)
       local addr = rd(f.xs1)
-      local old = Mem:read(width, addr, "load")
+      local old
+      if width == 8 then
+        local lo, hi = Mem:words64(addr)
+        old = bits.pack(lo, hi)
+      else
+        old = Mem:read(width, addr, "load")
+      end
       local b = rd(f.xs2)
       local a = old
       if width == 4 then a, b = SEXT(old, 32), sext32(b) end
       local new = op(a, b)
       if width == 4 then new = BAND(new, 0xFFFFFFFF) end
-      Mem:write(width, addr, norm(new), "store")
+      store_mem(width, addr, new)
       wr(f.xd, width == 4 and SEXT(old, 32) or old)
     end,
   }
@@ -224,6 +257,54 @@ for _, width in ipairs({4, 8}) do
   amo("amomax"  .. s, 0x14, width, function(a, b) return SLT(a, b) and b or a end)
   amo("amominu" .. s, 0x18, width, function(a, b) return ULT(a, b) and a or b end)
   amo("amomaxu" .. s, 0x1C, width, function(a, b) return ULT(a, b) and b or a end)
+end
+
+local function lr(name, funct5, width)
+  local f3 = width == 8 and 3 or 2
+  insn{
+    name=name,
+    match=BOR(LSHIFT(funct5, 27), BOR(LSHIFT(f3, 12), 0x2F)),
+    mask=BOR(0xF8000000, BOR(LSHIFT(7, 12), 0x7F)),
+    vars=AMO,
+    exec=function(f)
+      local addr = rd(f.xs1)
+      reservation = addr
+      local v
+      if width == 8 then
+        local lo, hi = Mem:words64(addr)
+        v = bits.pack(lo, hi)
+      else
+        v = SEXT(Mem:read(width, addr, "load"), 32)
+      end
+      wr(f.xd, v)
+    end,
+  }
+end
+
+local function sc(name, funct5, width)
+  local f3 = width == 8 and 3 or 2
+  insn{
+    name=name,
+    match=BOR(LSHIFT(funct5, 27), BOR(LSHIFT(f3, 12), 0x2F)),
+    mask=BOR(0xF8000000, BOR(LSHIFT(7, 12), 0x7F)),
+    vars=AMO,
+    exec=function(f)
+      local addr = rd(f.xs1)
+      if reservation ~= addr then
+        wr(f.xd, 1)
+        return
+      end
+      store_mem(width, addr, rd(f.xs2))
+      reservation = nil
+      wr(f.xd, 0)
+    end,
+  }
+end
+
+for _, width in ipairs({4, 8}) do
+  local s = width == 8 and ".d" or ".w"
+  lr("lr" .. s, 0x02, width)
+  sc("sc" .. s, 0x03, width)
 end
 
 -- ==== loads / stores ==========================================================
@@ -256,7 +337,7 @@ load("lwu", 0x00006003, 4, false)
 local function store(name, match, width)
   insn{
     name=name, match=match, mask=0x0000707F, vars=S,
-    exec=function(f) Mem:write(width, BADD(rd(f.xs1), f.imm), rd(f.xs2), "store") end,
+    exec=function(f) store_mem(width, BADD(rd(f.xs1), f.imm), rd(f.xs2)) end,
   }
 end
 
@@ -299,7 +380,7 @@ local function csrrr(name, match, write)
   insn{
     name=name, match=match, mask=0x0000707F, vars=CSR,
     exec=function(f)
-      local old = Csr:read(f.csr)
+      local old = csr_read(f.csr)
       if f.xs1 ~= 0 then csr_write(f.csr, write(old, rd(f.xs1))) end
       wr(f.xd, old)
     end,
@@ -314,7 +395,7 @@ local function csrimm(name, match, write)
   insn{
     name=name, match=match, mask=0x0000707F, vars=CSRI,
     exec=function(f)
-      local old = Csr:read(f.csr)
+      local old = csr_read(f.csr)
       if f.uimm ~= 0 then csr_write(f.csr, write(old, f.uimm)) end
       wr(f.xd, old)
     end,

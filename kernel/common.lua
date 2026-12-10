@@ -145,31 +145,39 @@ end
 -- All bit ops split into 32-bit halves so no precision is lost.
 -- ---------------------------------------------------------------------------
 function M.bits64()
+  local ffi = require("ffi")
   local bit_band, bit_bor, bit_bxor, bit_bnot = bit.band, bit.bor, bit.bxor, bit.bnot
   local bit_lshift, bit_rshift = bit.lshift, bit.rshift
   local B = { xlen = 64, mask = -1, sign = 0x8000000000000000 }
-  local low32 = {}
+  local i64 = ffi.new
+  local I64_2P32 = i64("int64_t", 0x100000000)
 
   local function u32(x) return x % 0x100000000 end
 
   local function words(x)
-    local lo = low32[x]
-    if lo then return lo, math.floor(x / 0x100000000) % 0x100000000 end
-    return x % 0x100000000, math.floor(x / 0x100000000) % 0x100000000
+    if type(x) == "number" then
+      return x % 0x100000000, math.floor(x / 0x100000000) % 0x100000000
+    end
+    return tonumber(bit_band(x, 0xFFFFFFFF)),
+           tonumber(bit_band(bit_rshift(x, 32), 0xFFFFFFFF))
   end
 
   local function pack(lo, hi)
     lo = u32(lo)
     hi = u32(hi)
-    if hi >= 0x80000000 then hi = hi - 0x100000000 end
-    local v = hi * 0x100000000 + lo
-    if v >= 0x20000000000000 or v <= -0x20000000000000 then
-      low32[v] = lo
-    end
+    local signed_hi = hi >= 0x80000000 and hi - 0x100000000 or hi
+    local v = i64("int64_t", signed_hi) * I64_2P32 + i64("int64_t", lo)
+    local n = tonumber(v)
+    if n >= -9007199254740992 and n <= 9007199254740992 then return n end
     return v
   end
 
-  function B.low32(v) return low32[v] end
+  function B.low32(v) local lo = words(v); return lo end
+  function B.lohi(v) return words(v) end
+  function B.tonum(v)
+    if type(v) == "number" then return v end
+    return tonumber(v)
+  end
   function B.pack(lo, hi) return pack(lo, hi) end
 
   local function mul32(a, b)
@@ -253,9 +261,10 @@ function M.bits64()
   function B.sext(v, bits)
     if bits >= 64 then return v end
     local m = B.lshift(1, bits - 1)
-    v = B.band(v, B.lshift(1, bits) - 1)
+    local top = B.add(B.lshift(1, bits), -1)
+    v = B.band(v, top)
     if B.band(v, m) ~= 0 then
-      return B.bor(v, B.bnot(B.lshift(1, bits) - 1))
+      return B.bor(v, B.bnot(top))
     end
     return v
   end

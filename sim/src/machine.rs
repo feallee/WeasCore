@@ -47,6 +47,13 @@ const L_FATC: u16 = 0x50D;
 const L_TOHOST: u16 = 0x51E;
 const L_FROMHOST: u16 = 0x51F;
 
+// HTIF packet layout: dev in [63:56], cmd in [55:48], payload in [47:0].
+const L_HTIF_DEV_SHIFT: u32 = 56;
+const L_HTIF_CMD_SHIFT: u32 = 48;
+const L_HTIF_DEV_CONSOLE: u64 = 1;
+const L_HTIF_CMD_WRITE: u64 = 0x01;
+const L_HTIF_CMD_IDENTITY: u64 = 0xFF;
+
 const SR_S: u64 = 1 << 0;
 const SR_PS: u64 = 1 << 1;
 const SR_EI: u64 = 1 << 2;
@@ -192,11 +199,41 @@ impl Inner {
         }
         let device = (v >> 56) & 0xFF;
         let cmd = (v >> 48) & 0xFF;
-        if device == 1 && cmd == 1 {
-            let ch = (v & 0xFF) as u8 as char;
-            print!("{ch}");
-            let _ = std::io::stdout().flush();
+        let payload = v & 0x0000_FFFF_FFFF_FFFF;
+        match cmd {
+            L_HTIF_CMD_WRITE if device == L_HTIF_DEV_CONSOLE => {
+                let ch = (payload & 0xFF) as u8 as char;
+                print!("{ch}");
+                let _ = std::io::stdout().flush();
+            }
+            L_HTIF_CMD_IDENTITY => self.legacy_htif_identity(device, payload),
+            _ => {}
         }
+    }
+
+    /// Answer `HTIF_CMD_IDENTITY`: `payload` packs the guest physical address of
+    /// the identity buffer in bits 47:8 and its capacity in bits 7:0. The host
+    /// writes the device's identity string there and raises `FROMHOST` so the
+    /// guest stops spinning in `htif_fromhost()`.
+    fn legacy_htif_identity(&mut self, device: u64, payload: u64) {
+        let addr = payload >> 8;
+        let capacity = (payload & 0xFF) as usize;
+        if capacity == 0 {
+            return;
+        }
+        let id: &[u8] = match device {
+            L_HTIF_DEV_CONSOLE => b"bcd",
+            _ => b"",
+        };
+        // Keep one byte for the NUL terminator the kernel expects.
+        let n = id.len().min(capacity - 1);
+        for (i, byte) in id.iter().take(n).enumerate() {
+            let _ = self.mem_write_raw(1, addr + i as u64, *byte as u64);
+        }
+        // Absent devices must read back as an empty string, not stale stack data.
+        let _ = self.mem_write_raw(1, addr + n as u64, 0);
+        let response = (device << L_HTIF_DEV_SHIFT) | (L_HTIF_CMD_IDENTITY << L_HTIF_CMD_SHIFT);
+        self.csr.insert(L_FROMHOST, response);
     }
 
     pub fn csr_write(&mut self, n: u16, v: u64) -> std::result::Result<(), u64> {
@@ -228,6 +265,10 @@ impl Inner {
             CSR_MCAUSE => {}
             L_STATUS if self.legacy => v = (v | SR_U64 | SR_S64) & M32 as u64,
             L_PTBR | L_FATC if self.legacy => self.flush_tlb(),
+            L_COMPARE if self.legacy => {
+                let s = self.csr_get(L_STATUS) & !SR_TIMER_IP;
+                self.csr.insert(L_STATUS, s & M32 as u64);
+            }
             L_TOHOST if self.legacy => {
                 self.legacy_htif(v);
                 v = 0; // host clears TOHOST after servicing it
@@ -394,7 +435,7 @@ impl Inner {
             if s & SR_PS != 0 { s |= SR_S } else { s &= !SR_S }
             if s & SR_PEI != 0 { s |= SR_EI } else { s &= !SR_EI }
             self.csr.insert(L_STATUS, s & M32 as u64);
-            return self.csr_get(L_EPC) & M32 as u64;
+            return self.csr_get(L_EPC) & self.mask();
         }
         let m = self.mask();
         let s = self.csr_get(CSR_MSTATUS);
@@ -431,7 +472,7 @@ impl Machine {
     }
 
     pub fn with_mem_size<P: AsRef<Path>>(kernel_path: P, mem_size: usize) -> LuaResult<Self> {
-        let lua = Lua::new();
+        let lua = unsafe { Lua::unsafe_new() };
         let xlen_cell = Rc::new(Cell::new(XLEN32));
         let legacy_cell = Rc::new(Cell::new(false));
         let inner = Rc::new(RefCell::new(Inner::new(mem_size, XLEN32)));
@@ -566,6 +607,28 @@ impl Machine {
             let inner = inner.clone();
             let xlen_cell = xlen_cell.clone();
             mem_tbl.set(
+                "write64",
+                lua.create_function(
+                    move |_, (_t, addr, lo, hi): (Table, i64, i64, i64)| -> LuaResult<()> {
+                        let mut inner = inner.borrow_mut();
+                        let m = if xlen_cell.get() == XLEN64 { M64 } else { M32 as u64 };
+                        let a = (addr as u64) & m;
+                        let v = ((hi as u64) << 32) | (lo as u64 & 0xFFFF_FFFF);
+                        match inner.mem_write(8, a, v, Access::Store) {
+                            Ok(()) => Ok(()),
+                            Err(cause) => {
+                                inner.trap = Some((cause, a));
+                                Err(trap_error())
+                            }
+                        }
+                    },
+                )?,
+            )?;
+        }
+        {
+            let inner = inner.clone();
+            let xlen_cell = xlen_cell.clone();
+            mem_tbl.set(
                 "write",
                 lua.create_function(
                     move |_, (_t, width, addr, value, kind): (Table, i64, i64, i64, Option<String>)| -> LuaResult<()> {
@@ -611,6 +674,16 @@ impl Machine {
                             Err(trap_error())
                         }
                     }
+                })?,
+            )?;
+        }
+        {
+            let inner = inner.clone();
+            csr_tbl.set(
+                "words64",
+                lua.create_function(move |_, (_t, n): (Table, i64)| -> LuaResult<(i64, i64)> {
+                    let v = inner.borrow().csr_read(n as u16).unwrap_or(0);
+                    Ok(((v & 0xFFFF_FFFF) as i64, ((v >> 32) & 0xFFFF_FFFF) as i64))
                 })?,
             )?;
         }
@@ -689,8 +762,15 @@ impl Machine {
         let g = self.lua.globals();
         g.set("pc", self.pc as i64)?;
         let xt: Table = g.get("X")?;
+        let xlo: Option<Table> = g.get("XLO").ok();
+        let xhi: Option<Table> = g.get("XHI").ok();
         for i in 0..32 {
-            xt.set(i as i64, self.x[i] as i64)?;
+            let v = self.x[i];
+            xt.set(i as i64, v as i64)?;
+            if let (Some(lo), Some(hi)) = (&xlo, &xhi) {
+                lo.set(i as i64, (v & 0xFFFF_FFFF) as i64)?;
+                hi.set(i as i64, (v >> 32) as i64)?;
+            }
         }
         Ok(())
     }
@@ -700,16 +780,27 @@ impl Machine {
         let g = self.lua.globals();
         let cur_pc: i64 = g.get("pc")?;
         self.pc = (cur_pc as u64) & m;
-        let xt: Table = g.get("X")?;
-        for i in 0..32 {
-            let v: i64 = xt.get(i as i64)?;
-            self.x[i] = (v as u64) & m;
+        let xlo: Option<Table> = g.get("XLO").ok();
+        let xhi: Option<Table> = g.get("XHI").ok();
+        if let (Some(lo), Some(hi)) = (&xlo, &xhi) {
+            for i in 0..32 {
+                let l: i64 = lo.get(i as i64)?;
+                let h: i64 = hi.get(i as i64)?;
+                self.x[i] = (((h as u64) << 32) | (l as u64 & 0xFFFF_FFFF)) & m;
+            }
+        } else {
+            let xt: Table = g.get("X")?;
+            for i in 0..32 {
+                let v: i64 = xt.get(i as i64)?;
+                self.x[i] = (v as u64) & m;
+            }
         }
         Ok(())
     }
 
     // ------------------------------------------------------------- execution
     pub fn step(&mut self) -> LuaResult<()> {
+        let fault_pc = self.pc;
         self.sync_to_lua()?;
         let res = self.step_fn.call::<()>(());
         self.sync_from_lua()?;
@@ -725,9 +816,9 @@ impl Machine {
         }
         if let Some((cause, tval)) = trap {
             if self.legacy {
-                self.handle_legacy_trap(cause, tval);
+                self.handle_legacy_trap(cause, tval, fault_pc);
             } else {
-                self.handle_trap(cause, tval);
+                self.handle_trap(cause, tval, fault_pc);
             }
         }
         let mut inner = self.inner.borrow_mut();
@@ -743,11 +834,11 @@ impl Machine {
         Ok(())
     }
 
-    pub fn handle_trap(&mut self, cause: u64, tval: u64) {
+    pub fn handle_trap(&mut self, cause: u64, tval: u64, fault_pc: u64) {
         let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
         let mut inner = self.inner.borrow_mut();
         inner.csr.insert(CSR_MCAUSE, cause & m);
-        inner.csr.insert(CSR_MEPC, self.pc & !3 & m);
+        inner.csr.insert(CSR_MEPC, fault_pc & !3 & m);
         inner.csr.insert(CSR_MTVAL, tval & m);
         let s = *inner.csr.get(&CSR_MSTATUS).unwrap();
         let mut s = (s & !MSTATUS_MPIE) | ((s & MSTATUS_MIE) << 4);
@@ -758,7 +849,7 @@ impl Machine {
         self.pc = *inner.csr.get(&CSR_MTVEC).unwrap_or(&0) & !3 & m;
     }
 
-    fn handle_legacy_trap(&mut self, cause: u64, tval: u64) {
+    fn handle_legacy_trap(&mut self, cause: u64, tval: u64, fault_pc: u64) {
         // STATUS/CAUSE are 32-bit in the angel ABI, but EPC/BADVADDR/PC are
         // sign-extended 64-bit addresses; truncating them loses the high half.
         let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
@@ -774,9 +865,9 @@ impl Machine {
         }
         s |= SR_S;
         inner.csr.insert(L_STATUS, s & sm);
-        inner.csr.insert(L_EPC, self.pc & m);
-        inner.csr.insert(L_CAUSE, cause & sm);
-        if matches!(cause, 8..=11) {
+        inner.csr.insert(L_EPC, fault_pc & m);
+        inner.csr.insert(L_CAUSE, cause & m);
+        if matches!(cause & 0x7FFF_FFFF, 8..=11) {
             inner.csr.insert(L_BADVADDR, tval & m);
         }
         self.pc = inner.csr_get(L_EVEC) & m;

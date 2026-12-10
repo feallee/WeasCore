@@ -44,6 +44,62 @@ fn angel_legacy_csr_and_htif() {
 }
 
 #[test]
+fn htif_identity_reports_console() {
+    let mut m = machine();
+    // csrrw x0, 0x51E, x5 — send HTIF_CMD_IDENTITY for device 1 with the
+    // identity buffer at physical 0x800 and capacity 0xFF.
+    m.set_reg64(5, (1 << 56) | (0xFF << 48) | (0x800 << 8) | 0xFF);
+    m.mem_write_bytes(0, &[0x73, 0x90, 0xE2, 0x51]);
+    m.step().unwrap();
+    assert_eq!(m.mem_read_bytes(0x800, 4), *b"bcd\0");
+    // Host must raise FROMHOST so the guest stops polling.
+    assert_eq!(m.csr64(0x51F), (1 << 56) | (0xFF << 48));
+}
+
+#[test]
+fn htif_identity_clears_absent_device() {
+    let mut m = machine();
+    m.mem_write_bytes(0x800, &[0xAA, 0xAA, 0xAA, 0xAA]);
+    m.set_reg64(5, (7 << 56) | (0xFF << 48) | (0x800 << 8) | 0xFF);
+    m.mem_write_bytes(0, &[0x73, 0x90, 0xE2, 0x51]);
+    m.step().unwrap();
+    assert_eq!(m.mem_read_bytes(0x800, 1), [0u8]);
+}
+
+#[test]
+fn lr_sc_d_roundtrip() {
+    let mut m = machine();
+    m.mem_write_bytes64(0x200, &0x0123_4567_89AB_CDEFu64.to_le_bytes());
+    m.set_reg64(1, 0x200);
+    m.set_reg64(2, 0xFFFF_FFFF_FFFF_0000);
+    // lr.d x3, 0(x1) ; sc.d x4, x2, 0(x1)
+    m.mem_write_bytes(0, &[0xAF, 0xB1, 0x00, 0x10, 0x2F, 0xB2, 0x20, 0x18]);
+    m.step().unwrap();
+    assert_eq!(m.get_reg64(3), 0x0123_4567_89AB_CDEF);
+    m.step().unwrap();
+    assert_eq!(m.get_reg64(4), 0); // success
+    assert_eq!(m.mem_read_u64(0x200), 0xFFFF_FFFF_FFFF_0000);
+}
+
+#[test]
+fn lr_sc_d_invalidated_by_store() {
+    let mut m = machine();
+    m.mem_write_bytes64(0x200, &0x0123_4567_89AB_CDEFu64.to_le_bytes());
+    m.set_reg64(1, 0x200);
+    m.set_reg64(2, 0xFFFF_FFFF_FFFF_0000);
+    // lr.d x3, 0(x1) ; sd x0, 0(x1) ; sc.d x4, x2, 0(x1)
+    m.mem_write_bytes(
+        0,
+        &[0xAF, 0xB1, 0x00, 0x10, 0x23, 0xB0, 0x00, 0x00, 0x2F, 0xB2, 0x20, 0x18],
+    );
+    for _ in 0..3 {
+        m.step().unwrap();
+    }
+    assert_eq!(m.get_reg64(4), 1); // reservation lost
+    assert_eq!(m.mem_read_u64(0x200), 0);
+}
+
+#[test]
 fn amoand_d_clears_64bit_bit() {
     let mut m = machine();
     m.mem_write_bytes64(0x100, &u64::MAX.to_le_bytes());
