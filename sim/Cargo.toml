@@ -2,7 +2,7 @@
 name = "weas-sim"
 version = "0.1.0"
 edition = "2021"
-description = "WeasCore RISC-V simulator host (Rust + mlua, loads kernel/rv32imac.lua)"
+description = "WeasCore RISC-V simulator host (Rust + LuaJIT via mlua, loads kernel/rv32imac.lua)"
 
 [lib]
 name = "weas_sim"
@@ -13,4 +13,4 @@ name = "weas-sim"
 path = "src/main.rs"
 
 [dependencies]
-mlua = { version = "0.10", features = ["lua54", "vendored"] }
+mlua = { version = "0.10", features = ["luajit", "vendored"] }

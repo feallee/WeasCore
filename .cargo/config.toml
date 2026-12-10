@@ -7,3 +7,7 @@ registry = "sparse+https://rsproxy.cn/index/"
 [http]
 timeout = 180
 multiplexing = true
+
+[env]
+SHELL = 'C:\Program Files\Git\bin\sh.exe'
+HOST_SYS = 'Windows'
