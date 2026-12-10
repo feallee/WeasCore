@@ -148,6 +148,7 @@ function M.bits64()
   local bit_band, bit_bor, bit_bxor, bit_bnot = bit.band, bit.bor, bit.bxor, bit.bnot
   local bit_lshift, bit_rshift = bit.lshift, bit.rshift
   local B = { xlen = 64, mask = -1, sign = 0x8000000000000000 }
+  local low4 = {}
 
   local function u32(x) return x % 0x100000000 end
 
@@ -159,8 +160,14 @@ function M.bits64()
     lo = u32(lo)
     hi = u32(hi)
     if hi >= 0x80000000 then hi = hi - 0x100000000 end
-    return hi * 0x100000000 + lo
+    local v = hi * 0x100000000 + lo
+    if v >= 0x20000000000000 or v <= -0x20000000000000 then
+      low4[v] = lo % 16
+    end
+    return v
   end
+
+  function B.low4(v) return low4[v] end
 
   local function mul32(a, b)
     local a0, a1 = a % 0x10000, math.floor(a / 0x10000)
@@ -312,9 +319,9 @@ end
 function M.fetch(B)
   return function()
     if B.band(pc, 1) ~= 0 then raise(0) end
-    local lo = B.band(Mem:read(2, pc), 0xFFFF)
+    local lo = B.band(Mem:read(2, pc, "exec"), 0xFFFF)
     if B.band(lo, 3) ~= 3 then return lo, 2 end
-    local hi = B.band(Mem:read(2, B.add(pc, 2)), 0xFFFF)
+    local hi = B.band(Mem:read(2, B.add(pc, 2), "exec"), 0xFFFF)
     return B.band(B.bor(lo, B.lshift(hi, 16)), B.mask), 4
   end
 end
@@ -435,7 +442,9 @@ function M.registry(B)
         local ins = list[i]
         if B.band(w, ins.mask) == ins.value then
           ins.exec(reg.decode(ins, w))
-          if not ins.jumps then set_pc(B.add(pc, len)) end
+          if not ins.jumps then
+            if next_pc then set_pc(next_pc(len)) else set_pc(B.add(pc, len)) end
+          end
           return
         end
       end

@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -33,6 +34,45 @@ pub const CSR_MTVAL: u16 = 0x343;
 pub const CSR_MIP: u16 = 0x344;
 pub const CSR_HARTID: u16 = 0xF14;
 
+// riscv-angel legacy privileged CSRs (old pre-ratification draft).
+const L_STATUS: u16 = 0x50A;
+const L_EPC: u16 = 0x502;
+const L_BADVADDR: u16 = 0x503;
+const L_PTBR: u16 = 0x504;
+const L_COUNT: u16 = 0x506;
+const L_COMPARE: u16 = 0x507;
+const L_EVEC: u16 = 0x508;
+const L_CAUSE: u16 = 0x509;
+const L_FATC: u16 = 0x50D;
+const L_TOHOST: u16 = 0x51E;
+const L_FROMHOST: u16 = 0x51F;
+
+const SR_S: u64 = 1 << 0;
+const SR_PS: u64 = 1 << 1;
+const SR_EI: u64 = 1 << 2;
+const SR_PEI: u64 = 1 << 3;
+const SR_U64: u64 = 1 << 5;
+const SR_S64: u64 = 1 << 6;
+const SR_VM: u64 = 1 << 7;
+const SR_TIMER_IE: u64 = 1 << 23; // (STATUS >> 16) & 0x80
+const SR_TIMER_IP: u64 = 1 << 31;
+
+const LEGACY_TLB_SIZE: usize = 1 << 19;
+const LEGACY_PTE_V: u64 = 1 << 0;
+const LEGACY_PTE_T: u64 = 1 << 1;
+const LEGACY_PTE_UR: u64 = 1 << 3;
+const LEGACY_PTE_UW: u64 = 1 << 4;
+const LEGACY_PTE_UX: u64 = 1 << 5;
+const LEGACY_PTE_SR: u64 = 1 << 6;
+const LEGACY_PTE_SW: u64 = 1 << 7;
+const LEGACY_PTE_SX: u64 = 1 << 8;
+
+const LEGACY_CAUSE_INSTR_FAULT: u64 = 1;
+const LEGACY_CAUSE_ILLEGAL: u64 = 2;
+const LEGACY_CAUSE_LOAD_FAULT: u64 = 10;
+const LEGACY_CAUSE_STORE_FAULT: u64 = 11;
+const LEGACY_CAUSE_TIMER: u64 = 0x8000_0000_0000_0007;
+
 const CSR_CYCLE: u16 = 0xC00;
 const CSR_TIME: u16 = 0xC01;
 const CSR_INSTRET: u16 = 0xC02;
@@ -44,16 +84,28 @@ const MSTATUS_MIE: u64 = 1 << 3;
 const MSTATUS_MPIE: u64 = 1 << 7;
 const MSTATUS_MPP: u64 = 3 << 11;
 
+#[derive(Clone, Copy)]
+enum Access {
+    Exec,
+    Load,
+    Store,
+}
+
 /// State shared between the Rust driver and the Lua callbacks.
 pub struct Inner {
     pub mem: Vec<u8>,
     pub csr: HashMap<u16, u64>,
     pub priv_mode: u64,
     pub xlen: u8,
+    pub legacy: bool,
     pub instret: u64,
     pub cycle: u64,
     /// Pending trap: (cause, tval). Set by `raise` / faulting bus access.
     pub trap: Option<(u64, u64)>,
+    tlb: Vec<u32>,
+    tlb_tag: Vec<u64>,
+    itlb: [u32; 4],
+    itlb_tag: [u64; 4],
 }
 
 impl Inner {
@@ -63,19 +115,28 @@ impl Inner {
             csr: HashMap::new(),
             priv_mode: 3,
             xlen,
+            legacy: false,
             instret: 0,
             cycle: 0,
             trap: None,
+            tlb: vec![0; LEGACY_TLB_SIZE],
+            tlb_tag: vec![u64::MAX; LEGACY_TLB_SIZE],
+            itlb: [0; 4],
+            itlb_tag: [u64::MAX; 4],
         };
         inner.set_misa();
         for reg in [
             CSR_MSTATUS, CSR_MIE, CSR_MTVEC, CSR_MSCRATCH, CSR_MEPC, CSR_MCAUSE, CSR_MTVAL,
             CSR_MIP, CSR_HARTID,
-            // Legacy riscv-angel CSRs used by its vmlinux.
-            0x500, 0x504, 0x506, 0x507, 0x50A, 0x50D,
+            0x500, 0x501, L_EPC, L_BADVADDR, L_PTBR, 0x505, L_COUNT, L_COMPARE,
+            L_EVEC, L_CAUSE, L_STATUS, 0x50B, 0x50C, L_FATC, 0x50E, 0x50F,
+            0x51C, 0x51D, L_TOHOST, L_FROMHOST,
         ] {
             inner.csr.insert(reg, 0);
         }
+        // riscv-angel boots in supervisor mode with 64-bit U/S state and
+        // exceptions disabled (STATUS.S | STATUS.U64 | STATUS.S64).
+        inner.csr.insert(L_STATUS, SR_S | SR_U64 | SR_S64);
         inner
     }
 
@@ -98,6 +159,22 @@ impl Inner {
         self.set_misa();
     }
 
+    pub fn set_legacy(&mut self, legacy: bool) {
+        self.legacy = legacy;
+        self.flush_tlb();
+    }
+
+    fn flush_tlb(&mut self) {
+        self.tlb.fill(0);
+        self.tlb_tag.fill(u64::MAX);
+        self.itlb = [0; 4];
+        self.itlb_tag = [u64::MAX; 4];
+    }
+
+    fn csr_get(&self, n: u16) -> u64 {
+        *self.csr.get(&n).unwrap_or(&0)
+    }
+
     pub fn csr_read(&self, n: u16) -> std::result::Result<u64, u64> {
         let m = self.mask();
         match n {
@@ -106,6 +183,19 @@ impl Inner {
             CSR_CYCLEH | CSR_INSTRETH => Ok((self.instret >> 32) as u64 & m),
             CSR_TIMEH => Ok((self.cycle >> 32) as u64 & m),
             _ => self.csr.get(&n).copied().map(|v| v & m).ok_or(n as u64),
+        }
+    }
+
+    fn legacy_htif(&mut self, v: u64) {
+        if v == 0 {
+            return;
+        }
+        let device = (v >> 56) & 0xFF;
+        let cmd = (v >> 48) & 0xFF;
+        if device == 1 && cmd == 1 {
+            let ch = (v & 0xFF) as u8 as char;
+            print!("{ch}");
+            let _ = std::io::stdout().flush();
         }
     }
 
@@ -131,18 +221,24 @@ impl Inner {
         match n {
             CSR_MSTATUS => {
                 let writable = MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP;
-                let cur = *self.csr.get(&n).unwrap();
+                let cur = self.csr_get(n);
                 v = (cur & !writable & m) | (v & writable);
             }
             CSR_MEPC | CSR_MTVEC => v &= !3, // IALIGN: bodies are 2-byte aligned
-            CSR_MCAUSE => {}                 // fully writable
+            CSR_MCAUSE => {}
+            L_STATUS if self.legacy => v = (v | SR_U64 | SR_S64) & M32 as u64,
+            L_PTBR | L_FATC if self.legacy => self.flush_tlb(),
+            L_TOHOST if self.legacy => {
+                self.legacy_htif(v);
+                v = 0; // host clears TOHOST after servicing it
+            }
             _ => {}
         }
         self.csr.insert(n, v & m);
         Ok(())
     }
 
-    fn mem_read(&self, width: usize, addr: u64) -> std::result::Result<u64, u64> {
+    fn mem_read_raw(&self, width: usize, addr: u64) -> std::result::Result<u64, u64> {
         let a = addr as usize;
         if a.checked_add(width).map_or(true, |end| end > self.mem.len()) {
             return Err(addr);
@@ -151,10 +247,10 @@ impl Inner {
         for k in 0..width {
             v |= (self.mem[a + k] as u64) << (8 * k);
         }
-        Ok(v & self.mask())
+        Ok(v)
     }
 
-    fn mem_write(&mut self, width: usize, addr: u64, value: u64) -> std::result::Result<(), u64> {
+    fn mem_write_raw(&mut self, width: usize, addr: u64, value: u64) -> std::result::Result<(), u64> {
         let a = addr as usize;
         if a.checked_add(width).map_or(true, |end| end > self.mem.len()) {
             return Err(addr);
@@ -165,11 +261,143 @@ impl Inner {
         Ok(())
     }
 
+    fn access_cause(&self, access: Access) -> u64 {
+        if self.legacy {
+            match access {
+                Access::Exec => LEGACY_CAUSE_INSTR_FAULT,
+                Access::Load => LEGACY_CAUSE_LOAD_FAULT,
+                Access::Store => LEGACY_CAUSE_STORE_FAULT,
+            }
+        } else {
+            match access {
+                Access::Exec => CAUSE_ACCESS_LOAD as u64,
+                Access::Load => CAUSE_ACCESS_LOAD as u64,
+                Access::Store => CAUSE_ACCESS_STORE as u64,
+            }
+        }
+    }
+
+    fn legacy_walk(&mut self, vaddr: u64) -> u64 {
+        let mut base = self.csr_get(L_PTBR) & 0xFFFF_E000;
+        let vpn = vaddr >> 13;
+        for level in 0..3 {
+            let shift = 33 - 10 * level;
+            let index = ((vaddr >> shift) & 0x3FF) as u64;
+            let pte = match self.mem_read_raw(8, base + index * 8) {
+                Ok(v) => v as u32,
+                Err(_) => return 0,
+            } as u64;
+            if pte & LEGACY_PTE_V == 0 {
+                return 0;
+            }
+            if pte & LEGACY_PTE_T != 0 {
+                base = pte & 0xFFFF_E000;
+            } else {
+                let fill = match level {
+                    0 => vpn & 0xFFFFF,
+                    1 => vpn & 0x3FF,
+                    _ => 0,
+                };
+                return (pte | (fill << 13)) & 0xFFFF_FFFF;
+            }
+        }
+        0
+    }
+
+    fn translate(&mut self, addr: u64, access: Access) -> std::result::Result<u64, u64> {
+        let cause = self.access_cause(access);
+        if !self.legacy || self.csr_get(L_STATUS) & SR_VM == 0 {
+            return Ok(addr & M32 as u64);
+        }
+        let vaddr = addr & M64;
+        let vpn = vaddr >> 13;
+        let pte = match access {
+            Access::Exec => {
+                let i = (vpn & 3) as usize;
+                if self.itlb_tag[i] == vpn {
+                    self.itlb[i] as u64
+                } else {
+                    let p = self.legacy_walk(vaddr);
+                    if p == 0 {
+                        return Err(cause);
+                    }
+                    self.itlb[i] = p as u32;
+                    self.itlb_tag[i] = vpn;
+                    p
+                }
+            }
+            Access::Load | Access::Store => {
+                let i = (vpn & (LEGACY_TLB_SIZE as u64 - 1)) as usize;
+                if self.tlb_tag[i] == vpn {
+                    self.tlb[i] as u64
+                } else {
+                    let p = self.legacy_walk(vaddr);
+                    if p == 0 {
+                        return Err(cause);
+                    }
+                    self.tlb[i] = p as u32;
+                    self.tlb_tag[i] = vpn;
+                    p
+                }
+            }
+        };
+
+        let supervisor = self.csr_get(L_STATUS) & SR_S != 0;
+        let required = match (access, supervisor) {
+            (Access::Exec, true) => LEGACY_PTE_SX,
+            (Access::Exec, false) => LEGACY_PTE_UX,
+            (Access::Load, true) => LEGACY_PTE_SR,
+            (Access::Load, false) => LEGACY_PTE_UR,
+            (Access::Store, true) => LEGACY_PTE_SW,
+            (Access::Store, false) => LEGACY_PTE_UW,
+        };
+        if pte & required == 0 {
+            return Err(cause);
+        }
+        Ok(((pte & 0xFFFF_E000) | (vaddr & 0x1FFF)) & M32 as u64)
+    }
+
+    fn mem_read(&mut self, width: usize, addr: u64, access: Access) -> std::result::Result<u64, u64> {
+        let cause = self.access_cause(access);
+        let pa = self.translate(addr, access).map_err(|_| cause)?;
+        self.mem_read_raw(width, pa).map_err(|_| cause)
+    }
+
+    fn mem_write(&mut self, width: usize, addr: u64, value: u64, access: Access) -> std::result::Result<(), u64> {
+        let cause = self.access_cause(access);
+        let pa = self.translate(addr, access).map_err(|_| cause)?;
+        self.mem_write_raw(width, pa, value).map_err(|_| cause)
+    }
+
+    fn tick_timer(&mut self) {
+        if !self.legacy {
+            return;
+        }
+        let count = (self.csr_get(L_COUNT) + 1) & M32 as u64;
+        self.csr.insert(L_COUNT, count);
+        let status = self.csr_get(L_STATUS);
+        if count == self.csr_get(L_COMPARE)
+            && status & SR_EI != 0
+            && status & SR_TIMER_IE != 0
+            && self.trap.is_none()
+        {
+            self.csr.insert(L_STATUS, status | SR_TIMER_IP);
+            self.trap = Some((LEGACY_CAUSE_TIMER, 0));
+        }
+    }
+
     fn do_mret(&mut self) -> u64 {
+        if self.legacy {
+            let mut s = self.csr_get(L_STATUS);
+            if s & SR_PS != 0 { s |= SR_S } else { s &= !SR_S }
+            if s & SR_PEI != 0 { s |= SR_EI } else { s &= !SR_EI }
+            self.csr.insert(L_STATUS, s & M32 as u64);
+            return self.csr_get(L_EPC) & M32 as u64;
+        }
         let m = self.mask();
-        let s = *self.csr.get(&CSR_MSTATUS).unwrap();
+        let s = self.csr_get(CSR_MSTATUS);
         let mpp = (s & MSTATUS_MPP) >> 11;
-        let target = *self.csr.get(&CSR_MEPC).unwrap() & m;
+        let target = self.csr_get(CSR_MEPC) & m;
         let mut s2 = (s & !MSTATUS_MIE) | ((s & MSTATUS_MPIE) >> 4);
         s2 &= !MSTATUS_MPP;
         s2 |= MSTATUS_MPIE;
@@ -191,6 +419,7 @@ pub struct Machine {
     x: [u64; 32],
     pc: u64,
     xlen: u8,
+    legacy: bool,
     pub insn_count: usize,
 }
 
@@ -202,6 +431,7 @@ impl Machine {
     pub fn with_mem_size<P: AsRef<Path>>(kernel_path: P, mem_size: usize) -> LuaResult<Self> {
         let lua = Lua::new();
         let xlen_cell = Rc::new(Cell::new(XLEN32));
+        let legacy_cell = Rc::new(Cell::new(false));
         let inner = Rc::new(RefCell::new(Inner::new(mem_size, XLEN32)));
         let g = lua.globals();
 
@@ -213,14 +443,20 @@ impl Machine {
         g.set("X", xt)?;
         g.set("pc", 0i64)?;
 
-        // `profile` carries xlen from the kernel script.
+        // `profile` carries xlen and ABI from the kernel script.
         {
             let xlen_cell = xlen_cell.clone();
+            let legacy_cell = legacy_cell.clone();
+            let inner = inner.clone();
             g.set(
                 "profile",
                 lua.create_function(move |_, t: Table| -> LuaResult<()> {
                     let x: i64 = t.get("xlen").unwrap_or(32);
                     xlen_cell.set(if x == 64 { XLEN64 } else { XLEN32 });
+                    let abi: String = t.get("abi").unwrap_or_default();
+                    let legacy = abi == "angel";
+                    legacy_cell.set(legacy);
+                    inner.borrow_mut().set_legacy(legacy);
                     Ok(())
                 })?,
             )?;
@@ -238,7 +474,7 @@ impl Machine {
                 "raise",
                 lua.create_function(move |_, cause: i64| -> LuaResult<()> {
                     let m = if xlen_cell.get() == XLEN64 { M64 } else { M32 as u64 };
-                    inner.borrow_mut().trap = Some((cause as u64 & 0xFFFF & m, 0));
+                    inner.borrow_mut().trap = Some((cause as u64 & m, 0));
                     Err(trap_error())
                 })?,
             )?;
@@ -276,7 +512,7 @@ impl Machine {
             lua.create_function(|_, ()| -> LuaResult<()> { Ok(()) })?,
         )?;
 
-        // Mem { read(width, addr), write(width, addr, value) }
+        // Mem { read(width, addr[, kind]), write(width, addr, value[, kind]) }
         let mem_tbl = lua.create_table()?;
         {
             let inner = inner.clone();
@@ -284,14 +520,18 @@ impl Machine {
             mem_tbl.set(
                 "read",
                 lua.create_function(
-                    move |_, (_t, width, addr): (Table, i64, i64)| -> LuaResult<i64> {
+                    move |_, (_t, width, addr, kind): (Table, i64, i64, Option<String>)| -> LuaResult<i64> {
+                        let access = match kind.as_deref() {
+                            Some("exec") => Access::Exec,
+                            _ => Access::Load,
+                        };
                         let mut inner = inner.borrow_mut();
                         let m = if xlen_cell.get() == XLEN64 { M64 } else { M32 as u64 };
-                        let res = inner.mem_read(width as usize, (addr as u64) & m);
-                        match res {
+                        let a = (addr as u64) & m;
+                        match inner.mem_read(width as usize, a, access) {
                             Ok(v) => Ok(v as i64),
-                            Err(tval) => {
-                                inner.trap = Some((CAUSE_ACCESS_LOAD as u64, tval));
+                            Err(cause) => {
+                                inner.trap = Some((cause, a));
                                 Err(trap_error())
                             }
                         }
@@ -305,18 +545,19 @@ impl Machine {
             mem_tbl.set(
                 "write",
                 lua.create_function(
-                    move |_, (_t, width, addr, value): (Table, i64, i64, i64)| -> LuaResult<()> {
+                    move |_, (_t, width, addr, value, kind): (Table, i64, i64, i64, Option<String>)| -> LuaResult<()> {
+                        let access = match kind.as_deref() {
+                            Some("exec") => Access::Exec,
+                            _ => Access::Store,
+                        };
                         let mut inner = inner.borrow_mut();
                         let m = if xlen_cell.get() == XLEN64 { M64 } else { M32 as u64 };
-                        let res = inner.mem_write(
-                            width as usize,
-                            (addr as u64) & m,
-                            (value as u64) & m,
-                        );
+                        let a = (addr as u64) & m;
+                        let res = inner.mem_write(width as usize, a, (value as u64) & m, access);
                         match res {
                             Ok(()) => Ok(()),
-                            Err(tval) => {
-                                inner.trap = Some((CAUSE_ACCESS_STORE as u64, tval));
+                            Err(cause) => {
+                                inner.trap = Some((cause, a));
                                 Err(trap_error())
                             }
                         }
@@ -338,7 +579,12 @@ impl Machine {
                     match res {
                         Ok(v) => Ok(v as i64),
                         Err(tval) => {
-                            inner.trap = Some((CAUSE_ILLEGAL as u64, tval));
+                            let cause = if inner.legacy {
+                                LEGACY_CAUSE_ILLEGAL
+                            } else {
+                                CAUSE_ILLEGAL as u64
+                            };
+                            inner.trap = Some((cause, tval));
                             Err(trap_error())
                         }
                     }
@@ -349,13 +595,30 @@ impl Machine {
             let inner = inner.clone();
             csr_tbl.set(
                 "write",
-                lua.create_function(move |_, (_t, n, v): (Table, i64, i64)| -> LuaResult<()> {
+                lua.create_function(move |_, (_t, n, v, low4): (Table, i64, i64, Option<i64>)| -> LuaResult<()> {
+                    let mut raw = v as u64;
+                    if n == L_TOHOST as i64 {
+                        if let Some(l) = low4 {
+                            if raw >= (1u64 << 53) {
+                                let nibble = l as u64 & 0xF;
+                                raw = (raw & !0xF) | nibble;
+                                if nibble >= 8 {
+                                    raw = raw.wrapping_sub(0x10);
+                                }
+                            }
+                        }
+                    }
                     let mut inner = inner.borrow_mut();
-                    let res = inner.csr_write(n as u16, v as u64);
+                    let res = inner.csr_write(n as u16, raw);
                     match res {
                         Ok(()) => Ok(()),
                         Err(tval) => {
-                            inner.trap = Some((CAUSE_ILLEGAL as u64, tval));
+                            let cause = if inner.legacy {
+                                LEGACY_CAUSE_ILLEGAL
+                            } else {
+                                CAUSE_ILLEGAL as u64
+                            };
+                            inner.trap = Some((cause, tval));
                             Err(trap_error())
                         }
                     }
@@ -383,6 +646,7 @@ impl Machine {
         lua.load(&src).exec()?;
 
         let xlen = xlen_cell.get();
+        let legacy = legacy_cell.get();
         inner.borrow_mut().set_xlen(xlen);
 
         let isa_count: Function = g.get("isa_count")?;
@@ -396,6 +660,7 @@ impl Machine {
             x: [0; 32],
             pc: 0,
             xlen,
+            legacy,
             insn_count: insn_count as usize,
         })
     }
@@ -429,14 +694,22 @@ impl Machine {
         self.sync_to_lua()?;
         let res = self.step_fn.call::<()>(());
         self.sync_from_lua()?;
-        let trap = self.inner.borrow_mut().trap.take();
+        let trap = {
+            let mut inner = self.inner.borrow_mut();
+            inner.tick_timer();
+            inner.trap.take()
+        };
         if let Err(e) = res {
             if trap.is_none() {
                 return Err(e);
             }
         }
         if let Some((cause, tval)) = trap {
-            self.handle_trap(cause, tval);
+            if self.legacy {
+                self.handle_legacy_trap(cause, tval);
+            } else {
+                self.handle_trap(cause, tval);
+            }
         }
         let mut inner = self.inner.borrow_mut();
         inner.instret += 1;
@@ -466,9 +739,34 @@ impl Machine {
         self.pc = *inner.csr.get(&CSR_MTVEC).unwrap_or(&0) & !3 & m;
     }
 
+    fn handle_legacy_trap(&mut self, cause: u64, tval: u64) {
+        let m = M32 as u64;
+        let mut inner = self.inner.borrow_mut();
+        let status = inner.csr_get(L_STATUS);
+        let mut s = status & !(SR_S | SR_PS | SR_EI | SR_PEI);
+        if status & SR_S != 0 {
+            s |= SR_PS;
+        }
+        if status & SR_EI != 0 {
+            s |= SR_PEI;
+        }
+        s |= SR_S;
+        inner.csr.insert(L_STATUS, s & m);
+        inner.csr.insert(L_EPC, self.pc & m);
+        inner.csr.insert(L_CAUSE, cause & M64);
+        if matches!(cause, 8..=11) {
+            inner.csr.insert(L_BADVADDR, tval & m);
+        }
+        self.pc = inner.csr_get(L_EVEC) & m;
+    }
+
     // --------------------------------------------------------------- helpers
     pub fn xlen(&self) -> u8 {
         self.xlen
+    }
+
+    pub fn is_legacy(&self) -> bool {
+        self.legacy
     }
 
     pub fn get_reg(&self, i: usize) -> u32 {

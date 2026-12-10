@@ -33,6 +33,17 @@ fn rv64_roundtrip_high_address() {
 }
 
 #[test]
+fn angel_legacy_csr_and_htif() {
+    let mut m = machine();
+    assert!(m.is_legacy());
+    assert_eq!(m.csr64(0x50A), 0x61); // S | U64 | S64, VM off
+    // csrrwi x0, 0x51E, 1 — write one byte to HTIF TOHOST.
+    m.mem_write_bytes(0, &[0x73, 0xD0, 0xE0, 0x51]);
+    m.step().unwrap();
+    assert_eq!(m.csr64(0x51E), 0); // host clears TOHOST after servicing
+}
+
+#[test]
 fn elf64_loads_and_runs() {
     let mut b = vec![0u8; 124];
     b[0..4].copy_from_slice(b"\x7fELF");

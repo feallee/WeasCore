@@ -148,9 +148,9 @@ fn main() -> ExitCode {
     });
 
     let needed = elf64.as_ref().map(|e| e.max_addr()).unwrap_or(0);
-    let default_mem = (1usize << 20)
-        .max(needed as usize)
-        .next_power_of_two();
+    // riscv-angel's CPU defaults to 10 MiB; vmlinux expects at least that.
+    let min_mem = if elf_class == 64 { 10usize << 20 } else { 1usize << 20 };
+    let default_mem = min_mem.max(needed as usize);
     let mem_size = args.mem_size.unwrap_or(default_mem);
 
     let mut machine = match Machine::with_mem_size(&kernel, mem_size) {
@@ -184,6 +184,11 @@ fn main() -> ExitCode {
         }
     } else if let Some(e) = &elf64 {
         e.load(&mut machine);
+        // riscv-angel writes the RAM size (MiB) to physical address 0 after
+        // loading the ELF; vmlinux reads it during bootmem setup.
+        machine.mem_write_bytes(0, &vec![0u8; 0x1000]);
+        let mib = (mem_size / (1 << 20)) as u32;
+        machine.mem_write_bytes(0, &mib.to_le_bytes());
         println!(
             "ELF64: entry=0x{:016X}, segments={}",
             e.entry,
@@ -285,6 +290,22 @@ fn main() -> ExitCode {
             ("mcause", 0x342),
             ("mtval", 0x343),
             ("mscratch", 0x340),
+        ] {
+            println!(
+                "{:<8} = 0x{:0width$X}",
+                name,
+                machine.csr64(n),
+                width = hexw
+            );
+        }
+        for (name, n) in [
+            ("lstatus", 0x50Au16),
+            ("lepc", 0x502),
+            ("lbadva", 0x503),
+            ("lptbr", 0x504),
+            ("levec", 0x508),
+            ("lcause", 0x509),
+            ("tohost", 0x51E),
         ] {
             println!(
                 "{:<8} = 0x{:0width$X}",

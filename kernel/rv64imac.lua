@@ -12,6 +12,7 @@ profile{
   nreg       = 32,
   nhart      = 1,
   priv       = "M",
+  abi        = "angel",
   extensions = { "I", "M", "A", "C", "Zicsr", "Sm" },
   csr        = { "machine" },
   reset_pc   = 0x00000000,
@@ -32,10 +33,41 @@ local reg = common.registry(bits)
 local insn = reg.insn
 reg.install()
 
-local function norm(v) return BADD(v, 0) end
+local LEGACY = true
+
+local function norm(v) return v end
 local function sext32(v) return SEXT(v, 32) end
 local function rd(i) return i == 0 and 0 or norm(X[i]) end
 local function wr(i, v) if i ~= 0 then X[i] = norm(v) end end
+
+local function csr_write(n, v)
+  Csr:write(n, v, bits.low4(v))
+end
+
+-- riscv-angel 的 RV64 实现把 PC 当作 32 位值做 LUI/AUIPC/JAL/JALR 运算，
+-- 结果再符号扩展到 64 位；JALR 也不清除 bit0。
+local function link_value()
+  if LEGACY then return sext32(BADD(pc, 4)) end
+  return BADD(pc, 4)
+end
+local function auipc_value(imm)
+  local uimm = LSHIFT(imm, 12)
+  if LEGACY then return sext32(BADD(BAND(pc, 0xFFFFF000), uimm)) end
+  return BADD(pc, sext32(uimm))
+end
+local function jal_target(imm)
+  if LEGACY then return sext32(BADD(BAND(pc, 0xFFFFFFFF), imm)) end
+  return BADD(pc, imm)
+end
+local function jalr_target(rs1, imm)
+  if LEGACY then return sext32(BADD(BAND(rs1, 0xFFFFFFFF), imm)) end
+  return BAND(BADD(rs1, imm), BNOT(1))
+end
+
+function next_pc(len)
+  if LEGACY then return sext32(BADD(pc, len)) end
+  return BADD(pc, len)
+end
 
 local R  = { xs2 = {24,20}, xs1 = {19,15}, xd = {11,7} }
 local I  = { imm = {31,20, signed=true}, xs1 = {19,15}, xd = {11,7} }
@@ -48,7 +80,7 @@ local CSR  = { csr = {31,20}, xs1 = {19,15}, xd = {11,7} }
 local CSRI = { csr = {31,20}, uimm = {19,15}, xd = {11,7} }
 
 local function br(f, cond)
-  set_pc(cond and BADD(pc, f.imm) or BADD(pc, 4))
+  set_pc(cond and jal_target(f.imm) or next_pc(4))
 end
 
 local MIN64 = -0x8000000000000000
@@ -124,7 +156,7 @@ insn{
 }
 insn{
   name="auipc", match=0x00000017, mask=0x0000007F, vars=U,
-  exec=function(f) wr(f.xd, BADD(pc, sext32(LSHIFT(f.imm, 12)))) end,
+  exec=function(f) wr(f.xd, auipc_value(f.imm)) end,
 }
 
 -- ==== RV64I 32-bit word operations ============================================
@@ -132,12 +164,12 @@ insn{
 regop("addw", 0x0000003B, function(f) wr(f.xd, sext32(BADD(sext32(rd(f.xs1)), sext32(rd(f.xs2))))) end)
 regop("subw", 0x4000003B, function(f) wr(f.xd, sext32(BSUB(sext32(rd(f.xs1)), sext32(rd(f.xs2))))) end)
 regop("sllw", 0x0000103B, function(f) wr(f.xd, sext32(LSHIFT(sext32(rd(f.xs1)), BAND(rd(f.xs2), 31)))) end)
-regop("srlw", 0x0000503B, function(f) wr(f.xd, sext32(RSHIFT(sext32(rd(f.xs1)), BAND(rd(f.xs2), 31)))) end)
+regop("srlw", 0x0000503B, function(f) wr(f.xd, sext32(BAND(RSHIFT(BAND(rd(f.xs1), 0xFFFFFFFF), BAND(rd(f.xs2), 31)), 0xFFFFFFFF))) end)
 regop("sraw", 0x4000503B, function(f) wr(f.xd, sext32(SRA(sext32(rd(f.xs1)), BAND(rd(f.xs2), 31)))) end)
 
 immop("addiw", 0x0000001B, 0x0000707F, function(f) wr(f.xd, sext32(BADD(sext32(rd(f.xs1)), f.imm))) end)
 immop("slliw", 0x0000101B, 0xFC00707F, function(f) wr(f.xd, sext32(LSHIFT(sext32(rd(f.xs1)), f.imm))) end)
-immop("srliw", 0x0000501B, 0xFC00707F, function(f) wr(f.xd, sext32(RSHIFT(sext32(rd(f.xs1)), f.imm))) end)
+immop("srliw", 0x0000501B, 0xFC00707F, function(f) wr(f.xd, sext32(BAND(RSHIFT(BAND(rd(f.xs1), 0xFFFFFFFF), f.imm), 0xFFFFFFFF))) end)
 immop("sraiw", 0x4000501B, 0xFC00707F, function(f) wr(f.xd, sext32(SRA(sext32(rd(f.xs1)), f.imm))) end)
 
 -- ==== M extension =============================================================
@@ -155,6 +187,44 @@ regop("divw",   0x0200403B, function(f) wr(f.xd, sext32(idiv(sext32(rd(f.xs1)), 
 regop("divuw",  0x0200503B, function(f) wr(f.xd, sext32(idivu(sext32(rd(f.xs1)), sext32(rd(f.xs2))))) end)
 regop("remw",   0x0200603B, function(f) wr(f.xd, sext32(irem(sext32(rd(f.xs1)), sext32(rd(f.xs2))))) end)
 regop("remuw",  0x0200703B, function(f) wr(f.xd, sext32(iremu(sext32(rd(f.xs1)), sext32(rd(f.xs2))))) end)
+
+-- ==== A extension: atomic memory operations ====================================
+-- riscv-angel 的早期启动代码用 amoor.d / amoand.d 维护位图，单 hart 下直接
+-- 读-改-写即可；aq/rl 位忽略。
+local AMO = { xs2 = {24,20}, xs1 = {19,15}, xd = {11,7} }
+
+local function amo(name, funct5, width, op)
+  local f3 = width == 8 and 3 or 2
+  local match = BOR(LSHIFT(funct5, 27), BOR(LSHIFT(f3, 12), 0x2F))
+  local mask = BOR(0xF8000000, BOR(LSHIFT(f3, 12), 0x7F))
+  insn{
+    name=name, match=match, mask=mask, vars=AMO,
+    exec=function(f)
+      local addr = rd(f.xs1)
+      local old = Mem:read(width, addr, "load")
+      local b = rd(f.xs2)
+      local a = old
+      if width == 4 then a, b = SEXT(old, 32), sext32(b) end
+      local new = op(a, b)
+      if width == 4 then new = BAND(new, 0xFFFFFFFF) end
+      Mem:write(width, addr, norm(new), "store")
+      wr(f.xd, width == 4 and SEXT(old, 32) or old)
+    end,
+  }
+end
+
+for _, width in ipairs({4, 8}) do
+  local s = width == 8 and ".d" or ".w"
+  amo("amoswap" .. s, 0x01, width, function(_, b) return b end)
+  amo("amoadd"  .. s, 0x00, width, BADD)
+  amo("amoxor"  .. s, 0x04, width, BXOR)
+  amo("amoor"   .. s, 0x08, width, BOR)
+  amo("amoand"  .. s, 0x0C, width, BAND)
+  amo("amomin"  .. s, 0x10, width, function(a, b) return SLT(a, b) and a or b end)
+  amo("amomax"  .. s, 0x14, width, function(a, b) return SLT(a, b) and b or a end)
+  amo("amominu" .. s, 0x18, width, function(a, b) return ULT(a, b) and a or b end)
+  amo("amomaxu" .. s, 0x1C, width, function(a, b) return ULT(a, b) and b or a end)
+end
 
 -- ==== loads / stores ==========================================================
 
@@ -180,7 +250,7 @@ load("lwu", 0x00006003, 4, false)
 local function store(name, match, width)
   insn{
     name=name, match=match, mask=0x0000707F, vars=S,
-    exec=function(f) Mem:write(width, BADD(rd(f.xs1), f.imm), rd(f.xs2)) end,
+    exec=function(f) Mem:write(width, BADD(rd(f.xs1), f.imm), rd(f.xs2), "store") end,
   }
 end
 
@@ -207,14 +277,13 @@ branch("bgeu", 0x00007063, function(a, b) return not ULT(a, b) end)
 
 insn{
   name="jal", match=0x0000006F, mask=0x0000007F, vars=J, jumps=true,
-  exec=function(f) wr(f.xd, BADD(pc, 4)); set_pc(BADD(pc, f.imm)) end,
+  exec=function(f) wr(f.xd, link_value()); set_pc(jal_target(f.imm)) end,
 }
 insn{
   name="jalr", match=0x00000067, mask=0x0000707F, vars=I, jumps=true,
   exec=function(f)
-    local t = BAND(BADD(rd(f.xs1), f.imm), BNOT(1))
-    wr(f.xd, BADD(pc, 4))
-    set_pc(t)
+    wr(f.xd, link_value())
+    set_pc(jalr_target(rd(f.xs1), f.imm))
   end,
 }
 
@@ -225,7 +294,7 @@ local function csrrr(name, match, write)
     name=name, match=match, mask=0x0000707F, vars=CSR,
     exec=function(f)
       local old = Csr:read(f.csr)
-      if f.xs1 ~= 0 then Csr:write(f.csr, write(old, rd(f.xs1))) end
+      if f.xs1 ~= 0 then csr_write(f.csr, write(old, rd(f.xs1))) end
       wr(f.xd, old)
     end,
   }
@@ -240,7 +309,7 @@ local function csrimm(name, match, write)
     name=name, match=match, mask=0x0000707F, vars=CSRI,
     exec=function(f)
       local old = Csr:read(f.csr)
-      if f.uimm ~= 0 then Csr:write(f.csr, write(old, f.uimm)) end
+      if f.uimm ~= 0 then csr_write(f.csr, write(old, f.uimm)) end
       wr(f.xd, old)
     end,
   }
@@ -254,8 +323,9 @@ csrimm("csrrci", 0x00007073, function(o, v) return BAND(o, BNOT(v)) end)
 
 insn{ name="fence",   match=0x0000000F, mask=0x0000707F, exec=function() end }
 insn{ name="fence.i", match=0x0000100F, mask=0x0000707F, exec=function() end }
-insn{ name="ecall",   match=0x00000073, mask=0xFFFFFFFF, exec=function() raise(11) end }
-insn{ name="ebreak",  match=0x00100073, mask=0xFFFFFFFF, exec=function() raise(2) end }
+insn{ name="ecall",   match=0x00000073, mask=0xFFFFFFFF, exec=function() raise(LEGACY and 6 or 11) end }
+insn{ name="ebreak",  match=0x00100073, mask=0xFFFFFFFF, exec=function() raise(LEGACY and 3 or 2) end }
+insn{ name="sret",    match=0x80000073, mask=0xFFFFFFFF, jumps=true, exec=function() mret() end }
 insn{ name="mret",    match=0x30200073, mask=0xFFFFFFFF, jumps=true, exec=function() mret() end }
 insn{ name="wfi",     match=0x10500073, mask=0xFFFFFFFF, exec=function() wfi() end }
 
