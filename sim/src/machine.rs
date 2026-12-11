@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::Path;
 use std::rc::Rc;
 
-use mlua::{Function, Lua, Result as LuaResult, Table, Value};
+use mlua::{Function, Lua, Result as LuaResult, Table};
 
 pub const M32: u32 = 0xFFFF_FFFF;
 pub const M64: u64 = 0xFFFF_FFFF_FFFF_FFFF;
@@ -504,11 +504,6 @@ impl Machine {
                 })?,
             )?;
         }
-        g.set(
-            "api_version",
-            lua.create_function(|_, _v: Value| -> LuaResult<()> { Ok(()) })?,
-        )?;
-
         // raise(cause)
         {
             let inner = inner.clone();

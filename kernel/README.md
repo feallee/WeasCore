@@ -10,13 +10,16 @@ step()       -- 取指 + 译码 + 执行 + 推进 PC（唯一入口，宿主循�
 
 ## 1. profile（内核"是什么"）
 
+内核脚本把 profile 作为唯一声明源传给 `common.isa()`；`isa()` 再转发给宿主的 `profile(t)`，并从中推导 `xlen` / 旧版 ABI，因此位宽只写一次：
+
 ```lua
-profile{
+require("common").isa{
   name       = "rv32imac",
-  xlen       = 32,                    -- 32 | 64
+  xlen       = 32,                    -- 32 | 64（唯一来源）
   nreg       = 32,                    -- 16 (RV32E) | 32
   nhart      = 1,                     -- 核心数，mhartid = 0..nhart-1
   priv       = "M",                   -- M | MS | MSU
+  abi        = "normal",              -- "angel" 启用旧版 32 位 PC 语义
   extensions = { "I", "M", "A", "C", "Zicsr", "Sm" },
   csr        = { "machine" },         -- 标准 CSR 集
   reset_pc   = 0x00000000,
@@ -26,6 +29,7 @@ profile{
 | 字段 | 用途 |
 |---|---|
 | `xlen` / `nreg` | 位宽与寄存器数；`nreg=32` 表示 RV32I，`X[0..31]` 可用 |
+| `abi` | `"angel"` 启用旧版 32 位 PC 语义（RV64 用），其它值用标准语义 |
 | `nhart` | 每 hart 独立 `X`/`pc`/CSR |
 | `extensions` | 声明实现的指令集（用于校验，缺实现即报错） |
 | `csr` | 标准 CSR 集；**自定义 CSR 由芯片层注入** |
@@ -41,8 +45,7 @@ profile{
 | `Csr:read(n)` / `Csr:write(n, v)` | CSR 访问；含权限检查 |
 | `raise(cause)` | 抛异常并中止本指令 |
 | `mret()` / `wfi()` | 特权切换 / 空闲提示（Env 层单点实现） |
-| `profile(t)` | 声明内核配置 |
-| `api_version(v)` | 声明契约版本 |
+| `profile(t)` | 声明内核配置（脚本经 `common.isa()` 间接调用） |
 
 ## 3. 指令定义
 

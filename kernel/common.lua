@@ -2,19 +2,20 @@
 -- Shared kernel infrastructure for rv32imac.lua / rv64imac.lua
 --
 -- Provides:
+--   * isa()     — injects all shared helpers into the caller script's env
 --   * bits32()  — LuaJIT-compatible 32-bit arithmetic helpers
+--   * bits64()  — 64-bit arithmetic helpers (pairs of 32-bit halves)
 --   * field()   — instruction bit-field extraction
+--   * fetch()   — 16/32-bit instruction fetch
 --   * registry()— instruction registration / decode / step engine
 --
--- The engine owns no architectural state; it accesses host-injected globals
--- (X / pc / Mem / Csr / raise / set_pc / mret / wfi) only at call time.
+-- ISA scripts only declare their profile and instruction templates;
+-- everything else lives here. The engine owns no architectural state; it
+-- accesses host-injected globals (X / pc / Mem / Csr / raise / set_pc / mret /
+-- wfi) only at call time.
 -- ============================================================================
 
 local M = {}
-
-function M.api_version(v)
-  api_version(v)
-end
 
 -- ---------------------------------------------------------------------------
 -- 32-bit arithmetic on LuaJIT doubles
@@ -478,6 +479,268 @@ function M.registry(B)
   end
 
   return reg
+end
+
+-- ---------------------------------------------------------------------------
+-- ISA script environment
+-- ---------------------------------------------------------------------------
+-- A kernel script declares everything in one profile table, then lists its
+-- instruction templates:
+--
+--   require("common").isa{
+--     name="rv32imac", xlen=32, ...          -- xlen/abi decide the helpers
+--   }
+--
+--   insn{ name="add", match=..., mask=..., vars=R,
+--         exec=function(f) wr(f.xd, rd(f.xs1) + rd(f.xs2)) end }
+--
+-- isa() forwards the table to the host's profile(), derives xlen/legacy from
+-- it (so xlen is stated only once), and injects all shared helpers into the
+-- caller's environment. Decode tables are live, so step()/isa_count() are
+-- installed before the insn{...} blocks run.
+function M.isa(profile)
+  profile = profile or {}
+  _G.profile(profile)
+  local xlen = profile.xlen == 64 and 64 or 32
+  local legacy = profile.abi == "angel"
+  local B = xlen == 64 and M.bits64() or M.bits32()
+  local env = setmetatable({}, { __index = _G })
+  env.bits = B
+
+  -- Field groups: bit ranges only, shared by both XLENs.
+  local R  = { xs2 = {24,20}, xs1 = {19,15}, xd = {11,7} }
+  local I  = { imm = {31,20, signed=true}, xs1 = {19,15}, xd = {11,7} }
+  local IL = { imm = {24,20}, xs1 = {19,15}, xd = {11,7} }
+  local S  = { imm = {{31,25},{11,7}, signed=true}, xs2 = {24,20}, xs1 = {19,15} }
+  local Bf = { imm = {{31,31},{7,7},{30,25},{11,8}, signed=true, shift=1},
+               xs2 = {24,20}, xs1 = {19,15} }
+  local J  = { imm = {{31,31},{19,12},{20,20},{30,21}, signed=true, shift=1}, xd = {11,7} }
+  local U  = { imm = {31,12}, xd = {11,7} }
+  local CSR  = { csr = {31,20}, xs1 = {19,15}, xd = {11,7} }
+  local CSRI = { csr = {31,20}, uimm = {19,15}, xd = {11,7} }
+  env.R, env.I, env.IL, env.S, env.B = R, I, IL, S, Bf
+  env.J, env.U, env.CSR, env.CSRI = J, U, CSR, CSRI
+
+  local BAND, BOR, BXOR, BNOT = B.band, B.bor, B.bxor, B.bnot
+  local LSHIFT, RSHIFT = B.lshift, B.rshift
+  env.BAND, env.BOR, env.BXOR, env.BNOT = BAND, BOR, BXOR, BNOT
+  env.LSHIFT, env.RSHIFT = LSHIFT, RSHIFT
+
+  local rd, wr, br, amo, lr, sc, next_pc
+
+  if xlen == 32 then
+    local MASK = 0xFFFFFFFF
+    env.M32 = MASK
+    function rd(i) if i == 0 then return 0 end return BAND(X[i], MASK) end
+    function wr(i, v) if i ~= 0 then X[i] = BAND(v, MASK) end end
+    env.sext, env.signed, env.sra = B.sext, B.signed, B.sra
+    env.mul32, env.mulhu = B.mul, B.mulhu
+    env.mulh, env.mulhsu = B.mulh, B.mulhsu
+    env.idiv, env.idivu = B.idiv, B.idivu
+    env.irem, env.iremu = B.irem, B.iremu
+
+    function br(f, cond)
+      if cond then set_pc(pc + f.imm) else set_pc(pc + 4) end
+    end
+
+    -- LR/SC reservation: any write invalidates it (single-hart, conservative).
+    local lr_addr = nil
+    function amo(f, op)
+      local a = rd(f.xs1)
+      if BAND(a, 3) ~= 0 then raise(6) end
+      local old = Mem:read(4, a)
+      local v = rd(f.xs2)
+      local new
+      if     op == "add"  then new = BAND(old + v, MASK)
+      elseif op == "xor"  then new = BXOR(old, v)
+      elseif op == "and"  then new = BAND(old, v)
+      elseif op == "or"   then new = BOR(old, v)
+      elseif op == "swap" then new = v
+      elseif op == "min"  then new = B.signed(old) < B.signed(v) and old or v
+      elseif op == "max"  then new = B.signed(old) > B.signed(v) and old or v
+      elseif op == "minu" then new = old < v and old or v
+      elseif op == "maxu" then new = old > v and old or v
+      end
+      Mem:write(4, a, new)
+      wr(f.xd, old)
+      lr_addr = nil
+    end
+    function lr(f)
+      local a = rd(f.xs1)
+      if BAND(a, 3) ~= 0 then raise(4) end
+      lr_addr = a
+      wr(f.xd, Mem:read(4, a))
+    end
+    function sc(f)
+      local a = rd(f.xs1)
+      if BAND(a, 3) ~= 0 then raise(6) end
+      if lr_addr == a then
+        Mem:write(4, a, rd(f.xs2))
+        wr(f.xd, 0)
+      else
+        wr(f.xd, 1)
+      end
+      lr_addr = nil
+    end
+  else
+    -- The host syncs XLO/XHI when these globals exist.
+    if not _G.XLO then _G.XLO = {} end
+    if not _G.XHI then _G.XHI = {} end
+    local XLO, XHI = _G.XLO, _G.XHI
+    local function norm(v) return v end
+    local function sext32(v) return B.sext(v, 32) end
+    function rd(i)
+      if i == 0 then return 0 end
+      if XLO[i] then return B.pack(XLO[i], XHI[i]) end
+      return norm(X[i])
+    end
+    function wr(i, v)
+      if i == 0 then return end
+      X[i] = norm(v)
+      XLO[i], XHI[i] = B.lohi(v)
+    end
+
+    env.BADD, env.BSUB = B.add, B.sub
+    env.SRA, env.SEXT = B.sra, B.sext
+    env.SLT, env.ULT = B.slt, B.ult
+    env.mul, env.mulh = B.mul, B.mulh
+    env.mulhsu, env.mulhu = B.mulhsu, B.mulhu
+    env.norm, env.sext32 = norm, sext32
+    env.LEGACY = legacy
+
+    local function csr_read(n)
+      local lo, hi = Csr:words64(n)
+      return B.pack(lo, hi)
+    end
+    local function csr_write(n, v)
+      Csr:write(n, B.tonum(v), B.low32(v))
+    end
+    env.csr_read, env.csr_write = csr_read, csr_write
+
+    local reservation = nil
+    local function store_mem(width, addr, v)
+      reservation = nil
+      if width == 8 then
+        local lo, hi = B.lohi(v)
+        Mem:write64(addr, lo, hi)
+      else
+        Mem:write(width, addr, B.tonum(v))
+      end
+    end
+    env.store_mem = store_mem
+
+    -- Angel ABI: PC arithmetic is 32-bit, results sign-extended to 64 bits.
+    local function link_value()
+      if legacy then return sext32(B.add(pc, 4)) end
+      return B.add(pc, 4)
+    end
+    local function auipc_value(imm)
+      local uimm = B.lshift(imm, 12)
+      if legacy then return sext32(B.add(BAND(pc, 0xFFFFF000), uimm)) end
+      return B.add(pc, sext32(uimm))
+    end
+    local function jal_target(imm)
+      if legacy then return sext32(B.add(BAND(pc, 0xFFFFFFFF), imm)) end
+      return B.add(pc, imm)
+    end
+    local function jalr_target(rs1, imm)
+      if legacy then return sext32(B.add(BAND(rs1, 0xFFFFFFFF), imm)) end
+      return BAND(B.add(rs1, imm), BNOT(1))
+    end
+    function next_pc(len)
+      if legacy then return sext32(B.add(pc, len)) end
+      return B.add(pc, len)
+    end
+    _G.next_pc = next_pc
+    env.link_value, env.auipc_value = link_value, auipc_value
+    env.jal_target, env.jalr_target = jal_target, jalr_target
+    env.next_pc = next_pc
+
+    function br(f, cond)
+      set_pc(cond and jal_target(f.imm) or next_pc(4))
+    end
+
+    local MIN64 = -0x8000000000000000
+    local function idiv(a, b)
+      if b == 0 then return -1 end
+      local sa, sb = B.signed(a), B.signed(b)
+      if sa == MIN64 and sb == -1 then return MIN64 end
+      local q = math.floor(sa / sb)
+      if (sa % sb) ~= 0 and ((sa < 0) ~= (sb < 0)) then q = q + 1 end
+      return norm(q)
+    end
+    local function idivu(a, b)
+      if b == 0 then return -1 end
+      local ua, ub = B.tonum(a), B.tonum(b)
+      if ua < 0 then ua = ua + 0x10000000000000000 end
+      if ub < 0 then ub = ub + 0x10000000000000000 end
+      return norm(math.floor(ua / ub))
+    end
+    local function irem(a, b)
+      if b == 0 then return a end
+      local sa, sb = B.signed(a), B.signed(b)
+      if sa == MIN64 and sb == -1 then return 0 end
+      return BSUB(a, B.mul(idiv(a, b), b))
+    end
+    local function iremu(a, b)
+      if b == 0 then return a end
+      local ua = a < 0 and a + 0x10000000000000000 or a
+      local ub = b < 0 and b + 0x10000000000000000 or b
+      return norm(ua % ub)
+    end
+    env.idiv, env.idivu = idiv, idivu
+    env.irem, env.iremu = irem, iremu
+
+    function amo(f, width, op)
+      local addr = rd(f.xs1)
+      local old
+      if width == 8 then
+        local lo, hi = Mem:words64(addr)
+        old = B.pack(lo, hi)
+      else
+        old = Mem:read(width, addr, "load")
+      end
+      local a, b = old, rd(f.xs2)
+      if width == 4 then a, b = B.sext(old, 32), sext32(b) end
+      local new = op(a, b)
+      if width == 4 then new = BAND(new, 0xFFFFFFFF) end
+      store_mem(width, addr, new)
+      wr(f.xd, width == 4 and B.sext(old, 32) or old)
+    end
+    function lr(f, width)
+      local addr = rd(f.xs1)
+      reservation = addr
+      local v
+      if width == 8 then
+        local lo, hi = Mem:words64(addr)
+        v = B.pack(lo, hi)
+      else
+        v = B.sext(Mem:read(width, addr, "load"), 32)
+      end
+      wr(f.xd, v)
+    end
+    function sc(f, width)
+      local addr = rd(f.xs1)
+      if reservation ~= addr then
+        wr(f.xd, 1)
+        return
+      end
+      store_mem(width, addr, rd(f.xs2))
+      reservation = nil
+      wr(f.xd, 0)
+    end
+  end
+
+  env.rd, env.wr = rd, wr
+  env.br, env.amo, env.lr, env.sc = br, amo, lr, sc
+
+  local reg = M.registry(B)
+  env.insn = reg.insn
+  reg.install()
+  reg.install_step()
+
+  setfenv(2, env)
+  return env
 end
 
 return M

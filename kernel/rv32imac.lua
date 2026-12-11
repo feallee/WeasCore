@@ -1,21 +1,21 @@
 -- ============================================================================
--- rv32imac kernel — single file, decode + execute in Lua
+-- rv32imac kernel — instruction templates (RV32I/M/A/C + Zicsr + system)
 --
---   step()   从 pc 取指 → 判长 → 译码 → 执行 → 推进 pc
---
--- 所有状态都通过宿主注入的全局访问（X / pc / Mem / Csr / raise / set_pc /
--- mret / wfi）。脚本本身不持有模拟状态。
+-- One isa() call carrying the profile + insn{...} blocks only. Decode/execute
+-- machinery and all helper bindings live in kernel/common.lua; architectural
+-- state is injected by the Rust host (X / pc / Mem / Csr / raise / set_pc /
+-- mret / wfi). xlen/abi are declared once in the profile below.
 --
 -- ==== 指令增删改指南 ====
 --   增加：复制任一 insn{...} 块，改 name / match / mask / vars / exec 五项。
 --         match/mask 由 UDB match 位串换算：0/1 位进 mask，1 位进 match。
 --   删除：整块删掉，无其他引用。
 --   修改：只改该块内字段；加载期自动校验重复名 / 重复编码 / 位越界。
---   复用：R/I/S/B/J/U/CSR/CSRI 是预定义字段组，见下方"常用字段组"。
+--   复用：R/I/IL/S/B/J/U/CSR/CSRI 是 common.lua 预定义字段组。
 --   组织：按扩展分区（ALU / M / A / load / store / branch / jump / Zicsr / system / RVC）。
 -- ============================================================================
 
-profile{
+require("common").isa{
   name       = "rv32imac",
   xlen       = 32,
   nreg       = 32,
@@ -25,48 +25,6 @@ profile{
   csr        = { "machine" },
   reset_pc   = 0x00000000,
 }
-
-api_version("1.0")
-
--- ============================================================================
--- 共用基础设施（kernel/common.lua）
--- ============================================================================
-
-local common = require("common")
-local bits = common.bits32()
-
-local M32 = bits.mask
-local BAND, BOR, BXOR, BNOT = bits.band, bits.bor, bits.bxor, bits.bnot
-local LSHIFT, RSHIFT = bits.lshift, bits.rshift
-local sext, signed, sra = bits.sext, bits.signed, bits.sra
-local mul32, mulhu, mulh, mulhsu = bits.mul, bits.mulhu, bits.mulh, bits.mulhsu
-local idiv, idivu, irem, iremu = bits.idiv, bits.idivu, bits.irem, bits.iremu
-
-local function rd(i) return i == 0 and 0 or BAND(X[i], M32) end
-local function wr(i, v) if i ~= 0 then X[i] = BAND(v, M32) end end
-
-local reg = common.registry(bits)
-local insn = reg.insn
-local decode = reg.decode
-reg.install()
-
--- 常用字段组（复用模板；新增指令优先复用，特殊字段直接写在 vars 里）
-
-local R  = { xs2 = {24,20}, xs1 = {19,15}, xd = {11,7} }
-local I  = { imm = {31,20, signed=true}, xs1 = {19,15}, xd = {11,7} }
-local IL = { imm = {24,20}, xs1 = {19,15}, xd = {11,7} }
-local S  = { imm = {{31,25},{11,7}, signed=true}, xs2 = {24,20}, xs1 = {19,15} }
-local B  = { imm = {{31,31},{7,7},{30,25},{11,8}, signed=true, shift=1},
-             xs2 = {24,20}, xs1 = {19,15} }
-local J  = { imm = {{31,31},{19,12},{20,20},{30,21}, signed=true, shift=1}, xd = {11,7} }
-local U  = { imm = {31,12}, xd = {11,7} }
-local CSR  = { csr = {31,20}, xs1 = {19,15}, xd = {11,7} }
-local CSRI = { csr = {31,20}, uimm = {19,15}, xd = {11,7} }
-
--- 分支辅助
-local function br(f, cond)
-  if cond then set_pc(pc + f.imm) else set_pc(pc + 4) end
-end
 
 -- ==== 整数 ALU（寄存器） ====================================================
 
@@ -342,56 +300,18 @@ insn{
 -- ==== A 扩展：原子指令（funct3 = 010，单 hart 下 read-modify-write 天然原子）
 -- 保留集：lr.w 记录地址，sc.w 命中才写入；任何写内存都会使保留失效
 
-local lr_addr = nil
-
-local function amo(f, op)
-  local a = rd(f.xs1)
-  if BAND(a, 3) ~= 0 then raise(6) end   -- AMO 地址须自然对齐
-  local old = Mem:read(4, a)
-  local v = rd(f.xs2)
-  local new
-  if     op == "add"  then new = BAND(old + v, M32)
-  elseif op == "xor"  then new = BXOR(old, v)
-  elseif op == "and"  then new = BAND(old, v)
-  elseif op == "or"   then new = BOR(old, v)
-  elseif op == "swap" then new = v
-  elseif op == "min"  then new = signed(old) < signed(v) and old or v
-  elseif op == "max"  then new = signed(old) > signed(v) and old or v
-  elseif op == "minu" then new = old < v and old or v
-  elseif op == "maxu" then new = old > v and old or v
-  end
-  Mem:write(4, a, new)
-  wr(f.xd, old)
-  lr_addr = nil        -- 任何写都使保留失效（含其他 hart，单 hart 下保守处理）
-end
-
 insn{
   name  = "lr.w",
   match = 0x1000202F, mask = 0xF800707F,
   vars  = { xd = {11,7}, xs1 = {19,15} },
-  exec  = function(f)
-    local a = rd(f.xs1)
-    if BAND(a, 3) ~= 0 then raise(4) end   -- LR 地址须自然对齐
-    lr_addr = a
-    wr(f.xd, Mem:read(4, a))
-  end,
+  exec  = function(f) lr(f) end,
 }
 
 insn{
   name  = "sc.w",
   match = 0x1800202F, mask = 0xF800707F,
   vars  = R,
-  exec  = function(f)
-    local a = rd(f.xs1)
-    if BAND(a, 3) ~= 0 then raise(6) end   -- SC 地址须自然对齐
-    if lr_addr == a then
-      Mem:write(4, a, rd(f.xs2))
-      wr(f.xd, 0)
-    else
-      wr(f.xd, 1)
-    end
-    lr_addr = nil
-  end,
+  exec  = function(f) sc(f) end,
 }
 
 insn{
@@ -821,9 +741,3 @@ insn{
   vars  = { xs2 = {6,2}, imm = {{8,7},{12,9}} },
   exec  = function(f) Mem:write(4, rd(2) + LSHIFT(f.imm, 2), rd(f.xs2)) end,
 }
-
--- ============================================================================
--- 执行入口（由 kernel/common.lua 提供）
--- ============================================================================
-
-reg.install_step()
