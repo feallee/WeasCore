@@ -16,7 +16,7 @@ require("common").isa{
   nhart      = 1,
   priv       = "M",
   abi        = "angel",
-  extensions = { "I", "M", "A", "C", "Zicsr", "Sm" },
+  extensions = { "I", "M", "A", "C", "F", "D", "Zicsr", "Sm" },
   csr        = { "machine" },
   reset_pc   = 0x00000000,
 }
@@ -756,4 +756,371 @@ insn{
   match = 0x10500073, mask = 0xFFFFFFFF,
   vars  = nil,
   exec  = function(f) wfi() end,
+}
+
+-- ==== 浮点 F/D（Lua double 软实现） =========================================
+-- 浮点寄存器放在 _G.FR（Lua number/double）；单精度指令用 f32() 回舍。
+-- 舍入模式固定 RNE，fcsr 只保存数值，不产生异常标志。
+
+local FP  = { rm = {14,12}, xs2 = {24,20}, xs1 = {19,15}, xd = {11,7} }
+local FPS = { imm = {{31,25},{11,7}, signed=true}, xs2 = {24,20}, xs1 = {19,15} }
+local FM4 = { xs3 = {31,27}, xs2 = {24,20}, xs1 = {19,15}, rm = {14,12}, xd = {11,7} }
+
+-- fnidx: 整型寄存器 <-> 浮点寄存器
+local function fmvxw(f)
+  local w = f2bits(frd(f.xs1))
+  wr(f.xd, w >= 0x80000000 and w - 0x100000000 or w)
+end
+
+local function fmvxd(f)
+  local lo, hi = d2bits(frd(f.xs1))
+  wr(f.xd, bits.pack(lo, hi))
+end
+
+local function fmvwx(f) fwr(f.xd, bits2f(BAND(rd(f.xs1), 0xFFFFFFFF))) end
+
+local function fmvdx(f)
+  local lo, hi = bits.lohi(rd(f.xs1))
+  fwr(f.xd, bits2d(lo, hi))
+end
+
+local function fsgn(f)
+  local a, b = frd(f.xs1), frd(f.xs2)
+  local mag = math.abs(a)
+  local neg
+  if f.rm == 0 then neg = fsign(b)
+  elseif f.rm == 1 then neg = not fsign(b)
+  elseif f.rm == 2 then neg = fsign(a) ~= fsign(b)
+  else return raise(2) end
+  fwr(f.xd, neg and -mag or mag)
+end
+
+local function fminmax(f, want_max)
+  local a, b = frd(f.xs1), frd(f.xs2)
+  if a ~= a then fwr(f.xd, b) return end
+  if b ~= b then fwr(f.xd, a) return end
+  if a == 0 and b == 0 then
+    -- 0 的符号位：min 取负零，max 取正零
+    if want_max then fwr(f.xd, fsign(a) and b or a)
+    else fwr(f.xd, fsign(a) and a or b) end
+    return
+  end
+  if want_max then fwr(f.xd, a > b and a or b) else fwr(f.xd, a < b and a or b) end
+end
+
+local function fcmp(f)
+  local a, b = frd(f.xs1), frd(f.xs2)
+  local r
+  if f.rm == 2 then r = a == b
+  elseif f.rm == 1 then r = a < b
+  elseif f.rm == 0 then r = a <= b
+  else return raise(2) end
+  wr(f.xd, r and 1 or 0)
+end
+
+local I32MIN, I32MAX, U32MAX = -0x80000000, 0x7FFFFFFF, 0xFFFFFFFF
+local I64MAX = bits.pack(0xFFFFFFFF, 0x7FFFFFFF)
+local TWO63 = 9223372036854775808.0
+
+local function rne(x)
+  local r = math.floor(x)
+  local d = x - r
+  if d > 0.5 then return r + 1 end
+  if d == 0.5 and (r % 2) ~= 0 then return r + 1 end
+  return r
+end
+
+local function cvt_w(x)
+  if x ~= x then return I32MAX end
+  if x <= I32MIN then return I32MIN end
+  if x >= I32MAX then return I32MAX end
+  return rne(x)
+end
+
+local function cvt_wu(x)
+  if x ~= x or x <= 0 then return 0 end
+  if x >= U32MAX then return U32MAX end
+  return rne(x)
+end
+
+local function cvt_l(x)
+  if x ~= x then return I64MAX end
+  if x <= -TWO63 then return -TWO63 end
+  if x >= TWO63 then return I64MAX end
+  return rne(x)
+end
+
+local function cvt_lu(x)
+  if x ~= x or x <= 0 then return 0 end
+  if x >= TWO63 * 2 then return -1 end
+  return rne(x)
+end
+
+local function fclassbits(neg, exp, frac, maxexp)
+  if exp == maxexp then
+    if frac then return 512 end              -- qNaN
+    return neg and 1 or 128                  -- -inf / +inf
+  end
+  if exp == 0 then
+    if frac then return neg and 4 or 32 end  -- 次正规数
+    return neg and 8 or 16                   -- -0 / +0
+  end
+  return neg and 2 or 64
+end
+
+local function fclassd(x)
+  local lo, hi = d2bits(x)
+  return fclassbits(hi >= 0x80000000, BAND(RSHIFT(hi, 20), 0x7FF),
+    BAND(hi, 0xFFFFF) ~= 0 or lo ~= 0, 0x7FF)
+end
+
+local function fclasss(x)
+  local w = f2bits(x)
+  return fclassbits(w >= 0x80000000, BAND(RSHIFT(w, 23), 0xFF),
+    BAND(w, 0x7FFFFF) ~= 0, 0xFF)
+end
+
+local function ffma(f, negmul, negadd, single)
+  local a, b, c = frd(f.xs1), frd(f.xs2), frd(f.xs3)
+  if single then a, b, c = f32(a), f32(b), f32(c) end
+  local r = a * b
+  if negmul then r = -r end
+  if negadd then r = r - c else r = r + c end
+  if single then r = f32(r) end
+  fwr(f.xd, r)
+end
+
+-- 载入 / 存储
+insn{
+  name  = "fld", match = 0x00003007, mask = 0x0000707F, vars = I,
+  exec  = function(f)
+    local lo, hi = Mem:words64(BADD(rd(f.xs1), f.imm))
+    fwr(f.xd, bits2d(lo, hi))
+  end,
+}
+
+insn{
+  name  = "flw", match = 0x00002007, mask = 0x0000707F, vars = I,
+  exec  = function(f)
+    fwr(f.xd, bits2f(BAND(Mem:read(4, BADD(rd(f.xs1), f.imm)), 0xFFFFFFFF)))
+  end,
+}
+
+insn{
+  name  = "fsd", match = 0x00003027, mask = 0x0000707F, vars = S,
+  exec  = function(f)
+    local lo, hi = d2bits(frd(f.xs2))
+    Mem:write64(BADD(rd(f.xs1), f.imm), lo, hi)
+  end,
+}
+
+insn{
+  name  = "fsw", match = 0x00002027, mask = 0x0000707F, vars = S,
+  exec  = function(f)
+    Mem:write(4, BADD(rd(f.xs1), f.imm), f2bits(frd(f.xs2)))
+  end,
+}
+
+-- 算术
+insn{
+  name  = "fadd.s", match = 0x00000053, mask = 0xFE00707F, vars = FP,
+  exec  = function(f) fwr(f.xd, f32(f32(frd(f.xs1)) + f32(frd(f.xs2)))) end,
+}
+
+insn{
+  name  = "fadd.d", match = 0x02000053, mask = 0xFE00707F, vars = FP,
+  exec  = function(f) fwr(f.xd, frd(f.xs1) + frd(f.xs2)) end,
+}
+
+insn{
+  name  = "fsub.s", match = 0x08000053, mask = 0xFE00707F, vars = FP,
+  exec  = function(f) fwr(f.xd, f32(f32(frd(f.xs1)) - f32(frd(f.xs2)))) end,
+}
+
+insn{
+  name  = "fsub.d", match = 0x0A000053, mask = 0xFE00707F, vars = FP,
+  exec  = function(f) fwr(f.xd, frd(f.xs1) - frd(f.xs2)) end,
+}
+
+insn{
+  name  = "fmul.s", match = 0x10000053, mask = 0xFE00707F, vars = FP,
+  exec  = function(f) fwr(f.xd, f32(f32(frd(f.xs1)) * f32(frd(f.xs2)))) end,
+}
+
+insn{
+  name  = "fmul.d", match = 0x12000053, mask = 0xFE00707F, vars = FP,
+  exec  = function(f) fwr(f.xd, frd(f.xs1) * frd(f.xs2)) end,
+}
+
+insn{
+  name  = "fdiv.s", match = 0x18000053, mask = 0xFE00707F, vars = FP,
+  exec  = function(f) fwr(f.xd, f32(f32(frd(f.xs1)) / f32(frd(f.xs2)))) end,
+}
+
+insn{
+  name  = "fdiv.d", match = 0x1A000053, mask = 0xFE00707F, vars = FP,
+  exec  = function(f) fwr(f.xd, frd(f.xs1) / frd(f.xs2)) end,
+}
+
+insn{
+  name  = "fsqrt.s", match = 0x58000053, mask = 0xFFF0707F, vars = FP,
+  exec  = function(f) fwr(f.xd, f32(math.sqrt(f32(frd(f.xs1))))) end,
+}
+
+insn{
+  name  = "fsqrt.d", match = 0x5A000053, mask = 0xFFF0707F, vars = FP,
+  exec  = function(f) fwr(f.xd, math.sqrt(frd(f.xs1))) end,
+}
+
+-- 符号注入 / 最小最大 / 比较
+insn{
+  name  = "fsgnj.s", match = 0x20000053, mask = 0xFE00707F, vars = FP,
+  exec  = fsgn,
+}
+
+insn{
+  name  = "fsgnj.d", match = 0x22000053, mask = 0xFE00707F, vars = FP,
+  exec  = fsgn,
+}
+
+insn{
+  name  = "fmin.s", match = 0x28000053, mask = 0xFE00707F, vars = FP,
+  exec  = function(f) fminmax(f, f.rm == 1) end,
+}
+
+insn{
+  name  = "fmin.d", match = 0x2A000053, mask = 0xFE00707F, vars = FP,
+  exec  = function(f) fminmax(f, f.rm == 1) end,
+}
+
+insn{
+  name  = "fcmp.s", match = 0xA0000053, mask = 0xFE00707F, vars = FP,
+  exec  = fcmp,
+}
+
+insn{
+  name  = "fcmp.d", match = 0xA2000053, mask = 0xFE00707F, vars = FP,
+  exec  = fcmp,
+}
+
+-- 转换 / 移动 / 分类
+insn{
+  name  = "fcvt.s.d", match = 0x40100053, mask = 0xFFF0707F, vars = FP,
+  exec  = function(f) fwr(f.xd, f32(frd(f.xs1))) end,
+}
+
+insn{
+  name  = "fcvt.d.s", match = 0x42000053, mask = 0xFFF0707F, vars = FP,
+  exec  = function(f) fwr(f.xd, frd(f.xs1)) end,
+}
+
+insn{
+  name  = "fcvt.w.s", match = 0xC0000053, mask = 0xFFF0707F, vars = FP,
+  exec  = function(f) wr(f.xd, cvt_w(f32(frd(f.xs1)))) end,
+}
+
+insn{
+  name  = "fcvt.wu.s", match = 0xC0100053, mask = 0xFFF0707F, vars = FP,
+  exec  = function(f) wr(f.xd, cvt_wu(f32(frd(f.xs1)))) end,
+}
+
+insn{
+  name  = "fcvt.l.s", match = 0xC0200053, mask = 0xFFF0707F, vars = FP,
+  exec  = function(f) wr(f.xd, cvt_l(f32(frd(f.xs1)))) end,
+}
+
+insn{
+  name  = "fcvt.lu.s", match = 0xC0300053, mask = 0xFFF0707F, vars = FP,
+  exec  = function(f) wr(f.xd, cvt_lu(f32(frd(f.xs1)))) end,
+}
+
+insn{
+  name  = "fcvt.w.d", match = 0xC2000053, mask = 0xFFF0707F, vars = FP,
+  exec  = function(f) wr(f.xd, cvt_w(frd(f.xs1))) end,
+}
+
+insn{
+  name  = "fcvt.wu.d", match = 0xC2100053, mask = 0xFFF0707F, vars = FP,
+  exec  = function(f) wr(f.xd, cvt_wu(frd(f.xs1))) end,
+}
+
+insn{
+  name  = "fcvt.l.d", match = 0xC2200053, mask = 0xFFF0707F, vars = FP,
+  exec  = function(f) wr(f.xd, cvt_l(frd(f.xs1))) end,
+}
+
+insn{
+  name  = "fcvt.lu.d", match = 0xC2300053, mask = 0xFFF0707F, vars = FP,
+  exec  = function(f) wr(f.xd, cvt_lu(frd(f.xs1))) end,
+}
+
+insn{
+  name  = "fmv.x.w", match = 0xE0000053, mask = 0xFFF0707F, vars = FP,
+  exec  = fmvxw,
+}
+
+insn{
+  name  = "fclass.s", match = 0xE0001053, mask = 0xFFF0707F, vars = FP,
+  exec  = function(f) wr(f.xd, fclasss(frd(f.xs1))) end,
+}
+
+insn{
+  name  = "fmv.x.d", match = 0xE2000053, mask = 0xFFF0707F, vars = FP,
+  exec  = fmvxd,
+}
+
+insn{
+  name  = "fclass.d", match = 0xE2001053, mask = 0xFFF0707F, vars = FP,
+  exec  = function(f) wr(f.xd, fclassd(frd(f.xs1))) end,
+}
+
+insn{
+  name  = "fmv.w.x", match = 0xF0000053, mask = 0xFFF0707F, vars = FP,
+  exec  = fmvwx,
+}
+
+insn{
+  name  = "fmv.d.x", match = 0xF2000053, mask = 0xFFF0707F, vars = FP,
+  exec  = fmvdx,
+}
+
+-- 融合乘加
+insn{
+  name  = "fmadd.s", match = 0x00000043, mask = 0x0600007F, vars = FM4,
+  exec  = function(f) ffma(f, false, false, true) end,
+}
+
+insn{
+  name  = "fmadd.d", match = 0x02000043, mask = 0x0600007F, vars = FM4,
+  exec  = function(f) ffma(f, false, false, false) end,
+}
+
+insn{
+  name  = "fmsub.s", match = 0x00000047, mask = 0x0600007F, vars = FM4,
+  exec  = function(f) ffma(f, false, true, true) end,
+}
+
+insn{
+  name  = "fmsub.d", match = 0x02000047, mask = 0x0600007F, vars = FM4,
+  exec  = function(f) ffma(f, false, true, false) end,
+}
+
+insn{
+  name  = "fnmsub.s", match = 0x0000004B, mask = 0x0600007F, vars = FM4,
+  exec  = function(f) ffma(f, true, false, true) end,
+}
+
+insn{
+  name  = "fnmsub.d", match = 0x0200004B, mask = 0x0600007F, vars = FM4,
+  exec  = function(f) ffma(f, true, false, false) end,
+}
+
+insn{
+  name  = "fnmadd.s", match = 0x0000004F, mask = 0x0600007F, vars = FM4,
+  exec  = function(f) ffma(f, true, true, true) end,
+}
+
+insn{
+  name  = "fnmadd.d", match = 0x0200004F, mask = 0x0600007F, vars = FM4,
+  exec  = function(f) ffma(f, true, true, false) end,
 }

@@ -86,7 +86,7 @@ fn alu_rtype() {
     ];
     for (name, f7, vals) in cases {
         for (a, b) in vals {
-            let mc = exec(r_type(f7, 2, 1, rtype_funct3(name), 3, 0x33), &[(1, a), (2, b)]);
+            let mut mc = exec(r_type(f7, 2, 1, rtype_funct3(name), 3, 0x33), &[(1, a), (2, b)]);
             assert_eq!(
                 mc.get_reg(3),
                 rtype_expected(name, a, b),
@@ -108,7 +108,7 @@ fn alu_itype() {
         (0x7, 0x0F, 0xFF, 0x0F),
     ];
     for (funct3, imm, a, want) in cases {
-        let mc = exec(i_type(imm, 1, funct3, 2, 0x13), &[(1, a)]);
+        let mut mc = exec(i_type(imm, 1, funct3, 2, 0x13), &[(1, a)]);
         assert_eq!(mc.get_reg(2), want, "funct3={funct3} imm={imm}");
     }
 }
@@ -118,7 +118,7 @@ fn alu_shifts_imm() {
     for (name, funct3, f7) in [("slli", 1u32, 0u32), ("srli", 5, 0), ("srai", 5, 0x20)] {
         for (a, sh) in [(0x8000_0001u32, 1u32), (0xFF, 4), (0xFFFF_FFFF, 31)] {
             let imm = ((f7 << 5) | sh) as i32;
-            let mc = exec(i_type(imm, 1, funct3, 2, 0x13), &[(1, a)]);
+            let mut mc = exec(i_type(imm, 1, funct3, 2, 0x13), &[(1, a)]);
             let want = match name {
                 "slli" => a << sh,
                 "srli" => a >> sh,
@@ -131,7 +131,7 @@ fn alu_shifts_imm() {
 
 #[test]
 fn lui_auipc() {
-    let mc = exec(u_type(0x12345, 1, 0x37), &[]);
+    let mut mc = exec(u_type(0x12345, 1, 0x37), &[]);
     assert_eq!(mc.get_reg(1), 0x1234_5000);
     let mut mc = m();
     Program::new(0x100).w32(u_type(0x1, 1, 0x17)).load(&mut mc);
@@ -200,30 +200,30 @@ fn branches() {
         (0x0, 5, 6, false),                   // beq not taken
     ];
     for (funct3, a, b, taken) in cases {
-        let mc = exec(b_type(8, 2, 1, funct3), &[(1, a), (2, b)]);
+        let mut mc = exec(b_type(8, 2, 1, funct3), &[(1, a), (2, b)]);
         assert_eq!(mc.pc(), if taken { 8 } else { 4 }, "funct3={funct3}");
     }
 }
 
 #[test]
 fn jal() {
-    let mc = exec(j_type(8, 1), &[]);
+    let mut mc = exec(j_type(8, 1), &[]);
     assert_eq!(mc.get_reg(1), 4);
     assert_eq!(mc.pc(), 8);
 }
 
 #[test]
 fn jalr() {
-    let mc = exec(i_type(0, 2, 0, 1, 0x67), &[(2, 0x40)]);
+    let mut mc = exec(i_type(0, 2, 0, 1, 0x67), &[(2, 0x40)]);
     assert_eq!(mc.get_reg(1), 4);
     assert_eq!(mc.pc(), 0x40);
-    let mc = exec(i_type(0, 2, 0, 1, 0x67), &[(2, 0x41)]);
+    let mut mc = exec(i_type(0, 2, 0, 1, 0x67), &[(2, 0x41)]);
     assert_eq!(mc.pc(), 0x40);
 }
 
 // ---------------------------------------------------------------- M
 fn mrun(funct3: u32, a: u32, b: u32) -> u32 {
-    let mc = exec(r_type(0x01, 2, 1, funct3, 3, 0x33), &[(1, a), (2, b)]);
+    let mut mc = exec(r_type(0x01, 2, 1, funct3, 3, 0x33), &[(1, a), (2, b)]);
     mc.get_reg(3)
 }
 
@@ -376,7 +376,7 @@ fn amo_ops() {
 // ---------------------------------------------------------------- CSR
 #[test]
 fn csrrw() {
-    let mc = exec(i_type(0x340, 2, 0x1, 1, 0x73), &[(2, 0x1234)]);
+    let mut mc = exec(i_type(0x340, 2, 0x1, 1, 0x73), &[(2, 0x1234)]);
     assert_eq!(mc.get_reg(1), 0);
     assert_eq!(mc.csr(0x340), 0x1234);
 }
@@ -405,7 +405,7 @@ fn csrrc() {
 
 #[test]
 fn csrrwi() {
-    let mc = exec(i_type(0x340, 31, 0x5, 1, 0x73), &[]); // uimm=31
+    let mut mc = exec(i_type(0x340, 31, 0x5, 1, 0x73), &[]); // uimm=31
     assert_eq!(mc.get_reg(1), 0);
     assert_eq!(mc.csr(CSR_MSCRATCH), 31);
 }
@@ -492,13 +492,13 @@ fn mret_works() {
 
 #[test]
 fn fence_nop() {
-    let mc = exec(0x0000_000F, &[]);
+    let mut mc = exec(0x0000_000F, &[]);
     assert_eq!(mc.pc(), 4);
 }
 
 #[test]
 fn wfi_nop() {
-    let mc = exec(0x1050_0073, &[]);
+    let mut mc = exec(0x1050_0073, &[]);
     assert_eq!(mc.pc(), 4);
 }
 

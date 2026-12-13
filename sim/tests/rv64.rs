@@ -113,6 +113,66 @@ fn amoand_d_clears_64bit_bit() {
 }
 
 #[test]
+fn amoand_d_keeps_low_word_near_2p53() {
+    // Regression: values one past -2^53 used to be handed back as a double by
+    // bits64.pack(), rounding onto -2^53 and silently zeroing the low word.
+    // This is exactly the bootmem bitmap update that corrupted page flags.
+    let mut m = machine();
+    m.mem_write_bytes64(0x100, &0xFFE0_0000_0007_FFFFu64.to_le_bytes());
+    m.set_reg64(1, 0x100);
+    m.set_reg64(2, 0xFFDF_FFFF_FFFF_FFFF); // ~(1 << 53)
+    // amoand.d x3, x2, 0(x1)
+    m.mem_write_bytes(0, &[0xAF, 0xB1, 0x20, 0x60]);
+    m.step().unwrap();
+    assert_eq!(m.get_reg64(3), 0xFFE0_0000_0007_FFFF);
+    assert_eq!(m.mem_read_u64(0x100), 0xFFC0_0000_0007_FFFF);
+}
+
+#[test]
+fn fp_fmv_and_fadd_d() {
+    let mut m = machine();
+    // 1.5
+    m.set_reg64(1, 0x3FF8_0000_0000_0000);
+    // fmv.d.x f0, x1 ; fadd.d f2, f0, f0 ; fmv.x.d x3, f2
+    m.mem_write_bytes(
+        0,
+        &[0x53, 0x80, 0x00, 0xF2, 0x53, 0x01, 0x00, 0x02, 0xD3, 0x01, 0x01, 0xE2],
+    );
+    for _ in 0..3 {
+        m.step().unwrap();
+    }
+    assert_eq!(m.get_reg64(3), 0x4008_0000_0000_0000); // 3.0
+}
+
+#[test]
+fn fp_fcvt_w_d_rounds_to_even() {
+    let mut m = machine();
+    m.set_reg64(1, 0xC004_0000_0000_0000); // -2.5
+    // fmv.d.x f0, x1 ; fcvt.w.d x4, f0
+    m.mem_write_bytes(0, &[0x53, 0x80, 0x00, 0xF2, 0x53, 0x02, 0x00, 0xC2]);
+    m.step().unwrap();
+    m.step().unwrap();
+    assert_eq!(m.get_reg64(4), u64::MAX - 1); // -2 (ties to even), sign extended
+}
+
+#[test]
+fn fp_fld_fsd_roundtrip() {
+    let mut m = machine();
+    m.mem_write_bytes64(0x200, &0x3FF8_0000_0000_0000u64.to_le_bytes()); // 1.5
+    m.set_reg64(1, 0x200);
+    m.set_reg64(2, 0x300);
+    // fld f0, 0(x1) ; fadd.d f0, f0, f0 ; fsd f0, 0(x2)
+    m.mem_write_bytes(
+        0,
+        &[0x07, 0xB0, 0x00, 0x00, 0x53, 0x00, 0x00, 0x02, 0x27, 0x30, 0x01, 0x00],
+    );
+    for _ in 0..3 {
+        m.step().unwrap();
+    }
+    assert_eq!(m.mem_read_u64(0x300), 0x4008_0000_0000_0000); // 3.0
+}
+
+#[test]
 fn elf64_loads_and_runs() {
     let mut b = vec![0u8; 124];
     b[0..4].copy_from_slice(b"\x7fELF");

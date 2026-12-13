@@ -110,6 +110,15 @@ insn{
 - 多 hart 场景需宿主提供真正原子的 `Mem:amo`，届时替换 `amo()` 内部即可
 - 编码经严格位域定义逐条核对
 
+#### F/D 扩展（44 条，仅 RV64 内核）
+
+`flw / fld / fsw / fsd`、`fadd / fsub / fmul / fdiv / fsqrt`（`.s` / `.d`）、`fsgnj / fsgnjn / fsgnjx`、`fmin / fmax`、`feq / flt / fle`、`fcvt.w / wu / l / lu .{s,d}`、`fcvt.s.d`、`fcvt.d.s`、`fmv.x.w / x.d`、`fmv.w.x / d.x`、`fclass`、`fmadd / fmsub / fnmsub / fnmadd`。
+
+- 浮点寄存器放在全局 `_G.FR`（值就是 Lua number/double），与 `XLO`/`XHI` 一样由宿主可见，可参与快照
+- 单精度指令按 `.s` 语义经 ffi `float` 回舍；`fld`/`fsd`/`fmv.*` 用 ffi union 做位级搬运，`fclass` 按原始位判断次正规/零/NaN
+- 舍入固定 RNE；`fflags`/`frm`/`fcsr` 只保存数值，不产生异常标志
+- 与 riscv-angel 参考实现不同：参考实现遇到浮点指令直接跳过（结果不确定），此处给出确定的软浮点结果，因此 busybox 的 `printf %f`、`fesetround` 等路径可正确执行
+
 ### 加载期自动校验
 
 脚本加载时逐条检查，任何失败立即中止（拒绝启动）：

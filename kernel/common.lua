@@ -167,10 +167,16 @@ function M.bits64()
     lo = u32(lo)
     hi = u32(hi)
     local signed_hi = hi >= 0x80000000 and hi - 0x100000000 or hi
-    local v = i64("int64_t", signed_hi) * I64_2P32 + i64("int64_t", lo)
-    local n = tonumber(v)
-    if n >= -9007199254740992 and n <= 9007199254740992 then return n end
-    return v
+    -- Hand back a plain double only when the whole 64-bit value is exactly
+    -- representable (|v| <= 2^53 - 2^32, i.e. the high word is small).  The
+    -- decision must be made on the 32-bit halves: converting an int64 that is
+    -- one past -2^53 to a double rounds it *onto* -2^53 and would silently
+    -- drop the low bits (that corrupted bootmem bitmaps during vmlinux boot).
+    if signed_hi >= -2097152 and signed_hi <= 2097151 then
+      return signed_hi * 0x100000000 + lo
+    end
+    if signed_hi == 2097152 and lo == 0 then return 9007199254740992 end
+    return i64("int64_t", signed_hi) * I64_2P32 + i64("int64_t", lo)
   end
 
   function B.low32(v) local lo = words(v); return lo end
@@ -180,6 +186,19 @@ function M.bits64()
     return tonumber(v)
   end
   function B.pack(lo, hi) return pack(lo, hi) end
+
+  -- ------------------------------------------------------------------
+  -- IEEE-754 payload helpers for the F/D extension.  FP registers hold
+  -- Lua doubles, so only the raw-bits transfers and single-precision
+  -- rounding need the FFI unions.
+  -- ------------------------------------------------------------------
+  local DU = ffi.new([[union { double d; struct { uint32_t lo, hi; } w; }]])
+  local FU = ffi.new([[union { float f; uint32_t u; }]])
+  function B.d2bits(x) DU.d = x; return DU.w.lo, DU.w.hi end
+  function B.bits2d(lo, hi) DU.w.lo = lo; DU.w.hi = hi; return DU.d end
+  function B.f2bits(x) FU.f = x; return FU.u end
+  function B.bits2f(w) FU.u = w; return FU.f end
+  function B.round_s(x) FU.f = x; return FU.f end
 
   local function mul32(a, b)
     local a0, a1 = a % 0x10000, math.floor(a / 0x10000)
@@ -330,12 +349,11 @@ end
 -- Fetch: 16-bit prefix decides 16/32-bit length
 -- ---------------------------------------------------------------------------
 function M.fetch(B)
+  -- One host call reads both halves (and keeps the trap address at the
+  -- instruction start), which halves the per-instruction callback count.
   return function()
     if B.band(pc, 1) ~= 0 then raise(0) end
-    local lo = B.band(Mem:read(2, pc, "exec"), 0xFFFF)
-    if B.band(lo, 3) ~= 3 then return lo, 2 end
-    local hi = B.band(Mem:read(2, B.add(pc, 2), "exec"), 0xFFFF)
-    return B.band(B.bor(lo, B.lshift(hi, 16)), B.mask), 4
+    return Mem:fetch(pc)
   end
 end
 
@@ -343,6 +361,8 @@ end
 -- Instruction registry / decoder / step engine
 -- ---------------------------------------------------------------------------
 function M.registry(B)
+  local bit = require("bit")
+  local band, bor, lshift, rshift = bit.band, bit.bor, bit.lshift, bit.rshift
   local by16, by32 = {}, {}
   local seen_name, seen_enc = {}, {}
   local count = 0
@@ -355,11 +375,15 @@ function M.registry(B)
       local segs, extra
       if type(spec[1]) == "table" then segs, extra = spec, spec
       else segs, extra = { spec }, spec end
-      local list = {}
-      for i = 1, #segs do list[i] = segs[i] end
+      local list, total = {}, 0
+      for i = 1, #segs do
+        list[i] = segs[i]
+        total = total + (segs[i][1] - segs[i][2] + 1)
+      end
       out[#out + 1] = {
         name   = name,
         segs   = list,
+        width  = total,
         signed = extra.signed == true,
         shift  = extra.shift,
         add    = extra.add,
@@ -370,20 +394,32 @@ function M.registry(B)
 
   local reg = {}
 
+  -- Field extraction runs for every instruction, so it stays on 32-bit
+  -- integer ops: the encoding is at most 32 bits wide, and the halves-based
+  -- 64-bit helpers cost several float operations per field.
   function reg.decode(ins, word)
-    local f = {}
+    -- The field table is reused per instruction: allocating one per step cost
+    -- a table (plus GC work) for every instruction of a 24M-instruction boot.
+    -- Every declared field is rewritten below, so stale values cannot leak.
+    local f = ins.f
     local defs = ins.fields
+    local w = word % 0x100000000
     for i = 1, #defs do
       local d = defs[i]
-      local v, total = 0, 0
-      for j = 1, #d.segs do
-        local s = d.segs[j]
-        local w = s[1] - s[2] + 1
-        v = B.bor(B.lshift(v, w), M.field(B, word, s[1], s[2]))
-        total = total + w
+      local segs = d.segs
+      local v, n = 0, #segs
+      if n == 1 then
+        local s = segs[1]
+        v = band(rshift(w, s[2]), lshift(1, s[1] - s[2] + 1) - 1)
+      else
+        for j = 1, n do
+          local s = segs[j]
+          local width = s[1] - s[2] + 1
+          v = bor(lshift(v, width), band(rshift(w, s[2]), lshift(1, width) - 1))
+        end
       end
-      if d.signed then v = B.sext(v, total) end
-      if d.shift then v = B.band(B.lshift(v, d.shift), B.mask) end
+      if d.signed then v = B.sext(v, d.width) end
+      if d.shift then v = lshift(v, d.shift) end
       if d.add then v = v + d.add end
       f[d.name] = v
     end
@@ -424,7 +460,7 @@ function M.registry(B)
     count = count + 1
 
     local ins = { name = name, value = t.match, mask = t.mask, len = len,
-                  fields = compile(t.vars), exec = t.exec,
+                  fields = compile(t.vars), exec = t.exec, f = {},
                   jumps = t.jumps == true }
     local list
     if len == 16 then
@@ -476,6 +512,21 @@ function M.registry(B)
 
   function reg.install_step()
     _G.step = reg.step
+    -- Batch entry point: run up to `n` instructions without returning to the
+    -- host between them.  `tick(pc)` (host-provided) services timers, halt
+    -- checks and returns true when the host needs to take over (pending trap
+    -- or the program stopped).  This removes one host->Lua call per
+    -- instruction, which dominated long boots.
+    local tick = _G.tick
+    _G.run = function(n)
+      local i = 0
+      while i < n do
+        reg.step()
+        i = i + 1
+        if tick and tick(pc) then break end
+      end
+      return i
+    end
   end
 
   return reg
@@ -608,12 +659,30 @@ function M.isa(profile)
     env.norm, env.sext32 = norm, sext32
     env.LEGACY = legacy
 
+    -- ---- F/D extension: soft-float on Lua doubles ------------------------
+    -- FP registers keep ordinary Lua numbers (doubles); single-precision ops
+    -- round through a float union so .s semantics stay exact.  The table is a
+    -- global so the host can snapshot it like XLO/XHI.
+    if not _G.FR then _G.FR = {} end
+    local FR = _G.FR
+    local function frd(i) return FR[i] or 0 end
+    local function fwr(i, v) FR[i] = v end
+    local function fsign(x) local _, hi = B.d2bits(x); return hi >= 0x80000000 end
+    local function f32(x) return B.round_s(x) end
+    env.frd, env.fwr, env.fsign, env.f32 = frd, fwr, fsign, f32
+    env.f2bits, env.bits2f = B.f2bits, B.bits2f
+    env.d2bits, env.bits2d = B.d2bits, B.bits2d
+
     local function csr_read(n)
       local lo, hi = Csr:words64(n)
       return B.pack(lo, hi)
     end
     local function csr_write(n, v)
-      Csr:write(n, B.tonum(v), B.low32(v))
+      -- Exact hand-off: a double cannot hold a 64-bit CSR value (HTIF packets
+      -- put the device tag in bits 63:56, and kernel addresses sit at
+      -- 0xFFFFFFFF8xxxxxxx), so the two 32-bit halves travel separately.
+      local lo, hi = B.lohi(v)
+      Csr:write(n, lo, hi)
     end
     env.csr_read, env.csr_write = csr_read, csr_write
 
@@ -624,7 +693,11 @@ function M.isa(profile)
         local lo, hi = B.lohi(v)
         Mem:write64(addr, lo, hi)
       else
-        Mem:write(width, addr, B.tonum(v))
+        -- Only the low word matters and it is exactly representable; going
+        -- through a double first would round the byte being stored (the
+        -- console ISR stores a whole FROMHOST packet with `sb`, so 0x6C would
+        -- arrive as 0x70).
+        Mem:write(width, addr, B.low32(v))
       end
     end
     env.store_mem = store_mem
@@ -680,7 +753,7 @@ function M.isa(profile)
       if b == 0 then return a end
       local sa, sb = B.signed(a), B.signed(b)
       if sa == MIN64 and sb == -1 then return 0 end
-      return BSUB(a, B.mul(idiv(a, b), b))
+      return B.sub(a, B.mul(idiv(a, b), b))
     end
     local function iremu(a, b)
       if b == 0 then return a end
@@ -698,7 +771,7 @@ function M.isa(profile)
         local lo, hi = Mem:words64(addr)
         old = B.pack(lo, hi)
       else
-        old = Mem:read(width, addr, "load")
+        old = Mem:read(width, addr)
       end
       local a, b = old, rd(f.xs2)
       if width == 4 then a, b = B.sext(old, 32), sext32(b) end
@@ -715,7 +788,7 @@ function M.isa(profile)
         local lo, hi = Mem:words64(addr)
         v = B.pack(lo, hi)
       else
-        v = B.sext(Mem:read(width, addr, "load"), 32)
+        v = B.sext(Mem:read(width, addr), 32)
       end
       wr(f.xd, v)
     end

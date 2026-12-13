@@ -8,7 +8,19 @@
 //!
 //! `--tohost` 指向一个 32 位字：写 1 表示 PASS，写其他非 0 值表示 FAIL。
 //! 退出码 0/1 供脚本判定。ELF class 自动选择 RV32/RV64 内核（可用 `--kernel` 覆盖）。
+//!
+//! 调试开关（环境变量，默认全关）：
+//!   WEAS_TRACE_PC=0x80009F70,...     命中这些 PC 时打印寄存器快照
+//!   WEAS_TRACE_WRITE=0x2A6000,0x2A60A0  打印落在该物理地址区间的写（含 pc/ra）
+//!   WEAS_TRACE_RANGE=100,200          逐条打印该 instret 区间的指令与寄存器
+//!   WEAS_TRACE_TRAP=user|own|all      打印被触发的陷阱
+//!   WEAS_TRACE_HTIF=1                 打印 HTIF 包（设备/命令/载荷）与 FROMHOST 读取
+//!   WEAS_TRACE_PTE=1                  打印内核态页表权限失败（含重新遍历结果）
+//!
+//! `--bench N` 只测宿主回调开销，不模拟程序。`--max-steps` 未指定且 stdin
+//! 是终端时没有步数上限（Ctrl-C 退出）；脚本/管道运行仍默认 100 万步。
 
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use weas_sim::elf::{elf_class, Elf32, Elf64};
@@ -32,16 +44,34 @@ fn parse_u64(s: &str) -> u64 {
     }
 }
 
+/// Any of the debug switches requires the slow single-step path so that the
+/// host can inspect every instruction.
+fn tracing() -> bool {
+    // WEAS_TRACE_HTIF is not listed: it only logs CSR traffic, which happens
+    // inside host callbacks and therefore works on the batched path too.
+    [
+        "WEAS_TRACE_PC",
+        "WEAS_TRACE_WRITE",
+        "WEAS_TRACE_RANGE",
+        "WEAS_TRACE_TRAP",
+    ]
+    .iter()
+    .any(|k| std::env::var(k).is_ok())
+}
+
 struct Args {
     kernel: Option<String>,
     elf: Option<String>,
     bin: Option<String>,
     bin_addr: u32,
     tohost: Option<u32>,
-    max_steps: u64,
+    /// `None` means "not given": an interactive console run then gets no step
+    /// budget at all, while batch runs keep the old 1M default.
+    max_steps: Option<u64>,
     mem_size: Option<usize>,
     dump: bool,
     dump_mem: Option<(u32, u32)>,
+    bench: Option<usize>,
 }
 
 fn parse_args() -> Args {
@@ -51,10 +81,11 @@ fn parse_args() -> Args {
         bin: None,
         bin_addr: 0,
         tohost: None,
-        max_steps: 1_000_000,
+        max_steps: None,
         mem_size: None,
         dump: false,
         dump_mem: None,
+        bench: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -66,9 +97,12 @@ fn parse_args() -> Args {
             "--tohost" => a.tohost = Some(parse_u32(&it.next().unwrap_or_default())),
             "--mem-size" => a.mem_size = Some(parse_u64(&it.next().unwrap_or_default()) as usize),
             "--max-steps" => {
-                a.max_steps = it.next().and_then(|s| s.parse().ok()).unwrap_or(1_000_000)
+                a.max_steps = Some(it.next().and_then(|s| s.parse().ok()).unwrap_or(1_000_000))
             }
             "--dump" => a.dump = true,
+            "--bench" => {
+                a.bench = Some(it.next().and_then(|s| s.parse().ok()).unwrap_or(1_000_000))
+            }
             "--dump-mem" => {
                 let addr = parse_u32(&it.next().unwrap_or_default());
                 let len = parse_u32(&it.next().unwrap_or_default());
@@ -221,18 +255,63 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let mut steps: u64 = 0;
-    let mut halted = false;
-    let mut last_pc = u64::MAX;
-    let mut stuck = 0;
-    let hexw = if machine.xlen() == 64 { 16 } else { 8 };
+    // Console input is forwarded to the guest unless explicitly disabled; the
+    // reader thread simply sees EOF when stdin is not a terminal.
+    let console = std::env::var("WEAS_NO_CONSOLE").is_err();
+    if console {
+        machine.enable_console();
+    }
 
-    while steps < args.max_steps {
-        if let Err(e) = machine.step() {
-            eprintln!("execution error after {steps} steps: {e}");
+    if let Some(n) = args.bench {
+        if let Err(e) = machine.bench(n) {
+            eprintln!("bench failed: {e}");
             return ExitCode::from(1);
         }
-        steps += 1;
+        return ExitCode::SUCCESS;
+    }
+
+    // A guest that is waiting at a shell prompt must not be cut off after a
+    // fixed number of instructions: when the run is interactive (console input
+    // is the terminal) there is no step budget, and Ctrl-C stops it.  Scripted
+    // runs keep the historical 1M default.
+    let interactive = console && std::io::stdin().is_terminal();
+    let max_steps = match args.max_steps {
+        Some(n) => n,
+        None if interactive => u64::MAX,
+        None => 1_000_000,
+    };
+    if interactive && args.max_steps.is_none() {
+        println!("console: stdin -> /dev/ttyHTIF0 (Ctrl-C to stop)");
+    }
+
+    let mut steps: u64 = 0;
+    let mut halted = false;
+    let mut idle_chunks = 0;
+    let hexw = if machine.xlen() == 64 { 16 } else { 8 };
+    // Trace modes need per-instruction host involvement; the batched path is
+    // what keeps a full vmlinux boot in the tens of seconds instead of minutes.
+    let single_step = tracing();
+
+    while steps < max_steps {
+        let done = if single_step {
+            match machine.step() {
+                Ok(()) => 1,
+                Err(e) => {
+                    eprintln!("execution error after {steps} steps: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            let todo = (max_steps - steps).min(1_000_000) as usize;
+            match machine.run_chunk(todo) {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("execution error after {steps} steps: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        };
+        steps += done as u64;
 
         if let Some(t) = tohost {
             if machine.mem_read_u32(t) != 0 {
@@ -241,14 +320,12 @@ fn main() -> ExitCode {
             }
         }
 
-        if machine.pc64() == last_pc {
-            stuck += 1;
-            if stuck > 4 {
-                break;
-            }
-        } else {
-            stuck = 0;
-            last_pc = machine.pc64();
+        if machine.halted() {
+            break;
+        }
+        idle_chunks = if done == 0 { idle_chunks + 1 } else { 0 };
+        if idle_chunks > 64 {
+            break;
         }
     }
 
@@ -265,7 +342,7 @@ fn main() -> ExitCode {
     if halted {
         let code = tohost.map(|t| machine.mem_read_u32(t)).unwrap_or(0);
         println!("tohost=0x{code:08X} -> {}", if pass { "PASS" } else { "FAIL" });
-    } else if steps >= args.max_steps {
+    } else if steps >= max_steps {
         println!("reached max-steps (no tohost signal)");
     }
 
