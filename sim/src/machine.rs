@@ -247,10 +247,8 @@ impl Inner {
             // harmless; rejecting them makes the guest take an illegal-instruction
             // trap and kills init.
             CSR_FFLAGS, CSR_FRM, CSR_FCSR,
-            // WCH QingKe private CSRs, written by every CH32V30x startup file
-            // (pipeline config, interrupt nesting, fast interrupt vectoring).
-            // Rejecting them traps before `main` and the firmware loops forever.
-            0x7C0, 0x800, 0x804, 0xBC0,
+            // Vendor-private CSRs come from the chip definition script and
+            // are registered by `set_chip`, not hardcoded in the core.
         ] {
             inner.csr_set(reg, 0);
         }
@@ -351,9 +349,17 @@ impl Inner {
         }
         match cmd {
             L_HTIF_CMD_WRITE if device == L_HTIF_DEV_CONSOLE => {
-                let ch = (payload & 0xFF) as u8 as char;
-                print!("{ch}");
-                let _ = std::io::stdout().flush();
+                let byte = (payload & 0xFF) as u8;
+                // The console is a board component: the board script decides
+                // whether to print, log, or drop HTIF output bytes.
+                let consumed = self
+                    .chip
+                    .as_mut()
+                    .map_or(false, |c| c.console_tx(0, byte));
+                if !consumed {
+                    print!("{}", byte as char);
+                    let _ = std::io::stdout().flush();
+                }
             }
             L_HTIF_CMD_IDENTITY => self.legacy_htif_identity(device, payload),
             // The console ISR acknowledges a delivered byte by writing TOHOST;
@@ -539,34 +545,50 @@ impl Inner {
         Ok(v)
     }
 
+    fn invalidate_pte(&mut self, addr: u64) {
+        // A PTE write must be visible to the very next access. The 3.4 kernel
+        // does not always issue an FATC write when relaxing a PTE, so do not
+        // rely on an explicit guest flush.
+        let pg = (addr >> 13) as usize;
+        if pg >= self.pt_pages.len() || !self.pt_pages[pg] {
+            return;
+        }
+        let pte_addr = addr & !7;
+        for i in 0..self.tlb.len() {
+            if self.tlb_pte[i] == pte_addr {
+                self.tlb_tag[i] = u64::MAX;
+            }
+        }
+        for i in 0..4 {
+            if self.itlb_pte[i] == pte_addr {
+                self.itlb_tag[i] = u64::MAX;
+            }
+        }
+    }
+
     fn mem_write_raw(&mut self, width: usize, addr: u64, value: u64) -> std::result::Result<(), u64> {
-        if let Some(chip) = &mut self.chip {
-            return match chip.write(width, addr, value) {
+        let pte_write = {
+            let pg = (addr >> 13) as usize;
+            pg < self.pt_pages.len() && self.pt_pages[pg]
+        };
+        let result = if let Some(chip) = &mut self.chip {
+            match chip.write(width, addr, value) {
                 Some(v) => v,
                 None => Err(addr),
-            };
-        }
-        let a = addr as usize;
-        if a.checked_add(width).map_or(true, |end| end > self.mem.len()) {
-            return Err(addr);
-        }
-        // A PTE write must be visible to the very next access.  The 3.4
-        // kernel does not always issue an FATC write when relaxing a PTE,
-        // so invalidate the cached translations here instead of relying on
-        // an explicit flush from the guest.
-        let pg = (addr >> 13) as usize;
-        if pg < self.pt_pages.len() && self.pt_pages[pg] {
-            let pte_addr = addr & !7;
-            for i in 0..self.tlb.len() {
-                if self.tlb_pte[i] == pte_addr {
-                    self.tlb_tag[i] = u64::MAX;
-                }
             }
-            for i in 0..4 {
-                if self.itlb_pte[i] == pte_addr {
-                    self.itlb_tag[i] = u64::MAX;
+        } else {
+            let a = addr as usize;
+            if a.checked_add(width).map_or(true, |end| end > self.mem.len()) {
+                Err(addr)
+            } else {
+                for k in 0..width {
+                    self.mem[a + k] = (value >> (8 * k)) as u8;
                 }
+                Ok(())
             }
+        };
+        if result.is_ok() && pte_write {
+            self.invalidate_pte(addr);
         }
         if let Some((lo, hi)) = self.trace_wr {
             let end = addr + width as u64;
@@ -577,10 +599,7 @@ impl Inner {
                 );
             }
         }
-        for k in 0..width {
-            self.mem[a + k] = (value >> (8 * k)) as u8;
-        }
-        Ok(())
+        result
     }
 
     fn access_cause(&self, access: Access) -> u64 {
@@ -837,6 +856,8 @@ pub struct Machine {
     xlen: u8,
     legacy: bool,
     pub insn_count: usize,
+    chip_name: String,
+    board_name: Option<String>,
 }
 
 impl Machine {
@@ -1202,6 +1223,8 @@ impl Machine {
             xlen,
             legacy,
             insn_count: insn_count as usize,
+            chip_name: String::new(),
+            board_name: None,
         })
     }
 
@@ -1611,23 +1634,99 @@ impl Machine {
     }
 
     // --------------------------------------------------------------- helpers
-    /// Enable a chip-level model. Must be called before loading the firmware.
-    pub fn set_chip(&mut self, name: &str) -> Result<(), String> {
-        match name {
-            "ch32v307" | "ch32v307vct6" => {
-                self.inner.borrow_mut().chip = Some(crate::chip::Chip::new());
-                self.set_pc(0x0800_0000);
-                Ok(())
+    /// Load a chip definition script and assemble the chip model from it.
+    /// Must be called before loading the firmware.
+    pub fn set_chip(&mut self, script: &str) -> Result<(), String> {
+        let def = crate::defs::load_chip(script)?;
+        self.set_chip_def(def)
+    }
+
+    fn set_chip_def(&mut self, def: crate::defs::ChipDef) -> Result<(), String> {
+        let vendor_csrs = def.vendor_csrs.clone();
+        let reset_pc = def.reset_pc;
+        let name = def.name.clone();
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.chip = Some(crate::chip::Chip::from_def(def));
+            for csr in vendor_csrs {
+                inner.csr_set(csr, 0);
             }
-            other => Err(format!("unknown chip: {other}")),
         }
+        self.set_pc64(reset_pc);
+        self.chip_name = name;
+        Ok(())
+    }
+
+    /// Load a board netlist script and assemble everything it references.
+    ///
+    /// A board is the single entry point: its `chip` field names the chip
+    /// definition script, which in turn carries the memory map, peripherals,
+    /// IRQs and vendor CSRs. Passing only a board script is therefore enough
+    /// to run firmware; an explicit `--chip` is still honoured and validated.
+    pub fn set_board(&mut self, script: &str) -> Result<(), String> {
+        let def = crate::defs::load_board(script)?;
+        let name = def.name.clone();
+        if self.inner.borrow().chip.is_none() {
+            let Some(chip) = def.chip.as_deref() else {
+                // Chip-less boards are legacy profiles (e.g. Linux/HTIF):
+                // kernel, memory and console are configured by the board.
+                self.board_name = Some(name);
+                return Ok(());
+            };
+            let base = def.path.parent();
+            let chip_def = crate::defs::load_chip_from(chip, base)?;
+            self.set_chip_def(chip_def)?;
+        }
+        if let Some(chip) = def.chip.as_deref() {
+            let current = self.inner.borrow().chip.as_ref().unwrap().name().to_string();
+            if !current.eq_ignore_ascii_case(chip)
+                && !current.eq_ignore_ascii_case(&format!("{chip}vct6"))
+            {
+                return Err(format!(
+                    "board `{}` expects chip `{}` but `{}` is loaded",
+                    def.name, chip, current
+                ));
+            }
+        }
+        let mut inner = self.inner.borrow_mut();
+        let chip = inner.chip.as_mut().unwrap();
+        chip.attach_board(crate::board::Board::from_def(def.clone()));
+        chip.attach_script(&def)?;
+        self.board_name = Some(name);
+        Ok(())
     }
 
     pub fn has_chip(&self) -> bool {
         self.inner.borrow().chip.is_some()
     }
 
-    /// Transmitted bytes from the chip's USART1, for diagnostics/tests.
+    pub fn chip_name(&self) -> &str {
+        &self.chip_name
+    }
+
+    pub fn board_name(&self) -> Option<&str> {
+        self.board_name.as_deref()
+    }
+
+    pub fn board_leds(&self) -> Vec<(String, bool)> {
+        self.inner
+            .borrow()
+            .chip
+            .as_ref()
+            .map(|c| c.board_leds())
+            .unwrap_or_default()
+    }
+
+    pub fn board_set_button(&mut self, name: &str, pressed: bool) -> Result<(), String> {
+        let mut inner = self.inner.borrow_mut();
+        let chip = inner
+            .chip
+            .as_mut()
+            .ok_or_else(|| "no chip loaded".to_string())?;
+        chip.board_set_button(name, pressed)
+    }
+
+    /// Transmitted bytes from the console UART, for diagnostics/tests.
     pub fn chip_tx_bytes(&self) -> Vec<u8> {
         self.inner.borrow().chip.as_ref().map(|c| c.tx_bytes().to_vec()).unwrap_or_default()
     }

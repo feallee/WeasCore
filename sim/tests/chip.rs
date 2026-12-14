@@ -3,6 +3,10 @@ use weas_sim::encoding::{i_type, s_type, u_type, Program};
 use weas_sim::Machine;
 
 const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../kernel/rv32imac.lua");
+const SCRIPTED_BOARD: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/scripted_board.lua"
+);
 
 fn machine() -> Machine {
     let mut m = Machine::with_mem_size(KERNEL, 1 << 20).unwrap();
@@ -104,4 +108,53 @@ fn qingke_csr_align() {
     assert_eq!(m.csr(0x804), 0x804);
     assert_eq!(m.csr(0x341), 0x74A);
     assert_eq!(m.csr(0x305), 7);
+}
+
+// ---------------------------------------------------------------- definitions
+/// Chip definitions are loaded from Lua; no address is hardcoded in Rust.
+#[test]
+fn chip_definition_script() {
+    let def = weas_sim::defs::load_chip("ch32v307").unwrap();
+    assert_eq!(def.name, "CH32V307VCT6");
+    assert_eq!(def.reset_pc, 0x0800_0000);
+    assert_eq!(def.regions.len(), 3);
+    assert!(def.vendor_csrs.contains(&0x804));
+    assert!(def
+        .peripherals
+        .iter()
+        .any(|p| p.kind == "gpio" && p.base == 0x4001_0800));
+    // Missing/invalid definitions must be rejected, not silently defaulted.
+    assert!(weas_sim::defs::load_chip("no_such_chip").is_err());
+}
+
+/// A single board script assembles its chip and runs Lua-defined behaviour.
+#[test]
+fn scripted_behavior_single_board_entry() {
+    let mut m = Machine::with_mem_size(KERNEL, 1 << 20).unwrap();
+    m.set_board(SCRIPTED_BOARD).unwrap();
+    assert_eq!(m.chip_name(), "Scripted");
+    assert_eq!(m.board_name(), Some("Scripted Board"));
+    // The generic model would read 0; the Lua handler returns 0x5A per byte.
+    assert_eq!(m.mem_read_bytes(0x4000_0000, 4), vec![0x5A; 4]);
+    m.mem_write_bytes(0x4000_0000, &[0xFF, 0, 0, 0]);
+    assert!(m.step().is_ok());
+}
+
+/// Board netlist drives LEDs from GPIO levels and buttons back into GPIO.
+#[test]
+fn board_netlist_propagation() {
+    let mut m = machine();
+    m.set_board("ch32v307_eval").unwrap();
+    assert_eq!(m.board_name(), Some("CH32V307 Eval"));
+
+    // GPIOA.OUTDR bit0 is connected to LED1 through the scripted net.
+    m.mem_write_bytes(0x4001_080C, &1u32.to_le_bytes());
+    assert_eq!(m.board_leds(), vec![("LED1".to_string(), true)]);
+    m.mem_write_bytes(0x4001_080C, &0u32.to_le_bytes());
+    assert_eq!(m.board_leds(), vec![("LED1".to_string(), false)]);
+
+    // Releasing an active-low button drives PC13 high.
+    m.board_set_button("KEY1", false).unwrap();
+    assert_ne!(m.mem_read_u32(0x4001_1008) & (1 << 13), 0);
+    assert!(weas_sim::defs::load_board("no_such_board").is_err());
 }

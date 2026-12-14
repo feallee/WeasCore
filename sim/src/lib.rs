@@ -3,8 +3,11 @@
 //! The instruction engine is a Lua kernel (`kernel/rv32imac.lua` or
 //! `kernel/rv64imac.lua`); this crate is the host that injects architectural
 //! state and drives `step()`.
+pub mod board;
 pub mod chip;
+pub mod defs;
 pub mod encoding;
+pub mod script;
 pub mod elf;
 pub mod machine;
 

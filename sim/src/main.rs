@@ -1,6 +1,9 @@
 //! Command-line simulator host.
 //!
 //! Examples
+//!   weas-sim --board ch32v307_eval.lua               # board script owns chip/firmware/console
+//!   weas-sim --board vmlinux.lua                     # kernel/ELF/memory come from the board script
+//!   weas-sim --board <board_file_name>.lua [--elf PATH]
 //!   weas-sim --elf test.elf --max-steps 200000
 //!   weas-sim --kernel kernel/rv64imac.lua --elf vmlinux --mem-size 0x400000
 //!   weas-sim --bin prog.bin --bin-addr 0 --max-steps 10000 --dump
@@ -59,8 +62,30 @@ fn tracing() -> bool {
     .any(|k| std::env::var(k).is_ok())
 }
 
+/// Resolve a board-declared path relative to the board script first.
+fn resolve_board_path(asset: &str, base: &std::path::Path) -> Result<String, String> {
+    weas_sim::defs::resolve_asset(asset, base)
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Accept `rv64imac`, `rv64imac.lua`, or `kernel/rv64imac.lua` in scripts.
+fn resolve_kernel_spec(spec: &str, base: &std::path::Path) -> Result<String, String> {
+    let with_lua = if spec.ends_with(".lua") {
+        spec.to_string()
+    } else {
+        format!("{spec}.lua")
+    };
+    for candidate in [spec.to_string(), with_lua.clone(), format!("kernel/{with_lua}")] {
+        if let Ok(path) = resolve_board_path(&candidate, base) {
+            return Ok(path);
+        }
+    }
+    Err(format!("kernel not found: {spec}"))
+}
+
 struct Args {
     chip: Option<String>,
+    board: Option<String>,
     kernel: Option<String>,
     elf: Option<String>,
     bin: Option<String>,
@@ -78,6 +103,7 @@ struct Args {
 fn parse_args() -> Args {
     let mut a = Args {
         chip: None,
+        board: None,
         kernel: None,
         elf: None,
         bin: None,
@@ -93,6 +119,7 @@ fn parse_args() -> Args {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--chip" => a.chip = it.next(),
+            "--board" => a.board = it.next(),
             "--kernel" => a.kernel = it.next(),
             "--elf" => a.elf = it.next(),
             "--bin" => a.bin = it.next(),
@@ -113,7 +140,7 @@ fn parse_args() -> Args {
             }
             "-h" | "--help" => {
                 println!(
-                    "weas-sim [--chip ch32v307] [--kernel PATH] (--elf PATH | --bin PATH [--bin-addr ADDR])\n         [--mem-size BYTES] [--tohost ADDR] [--max-steps N] [--dump] [--dump-mem ADDR LEN]\n\n--chip enables a chip-level model (Flash/SRAM map + GPIO/USART/PFIC/timer)."
+                    "weas-sim --board <board_file_name>.lua [--kernel PATH]\n         [--elf PATH | --bin PATH [--bin-addr ADDR]] [--mem-size BYTES] [--tohost ADDR]\n         [--max-steps N] [--dump] [--dump-mem ADDR LEN]\n\n--board is the single entry point: board -> chip -> (kernel + memory +\nperipherals) -> components + nets. `chips/*.lua` selects the kernel and owns\nRAM; `boards/*.lua` may also name the ELF image and console behavior.\nA bare file name such as `ch32v307_eval.lua` is resolved under `boards/`; a\nfull path is used as-is. CLI flags override script-declared values."
                 );
                 std::process::exit(0);
             }
@@ -129,7 +156,54 @@ fn parse_args() -> Args {
 fn main() -> ExitCode {
     let args = parse_args();
 
-    let elf_bytes = if let Some(path) = &args.elf {
+    let board_def = match &args.board {
+        Some(s) => match weas_sim::defs::load_board(s) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("board definition error: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let board_base = board_def
+        .as_ref()
+        .map(|d| d.path.parent().unwrap_or_else(|| std::path::Path::new(".")))
+        .unwrap_or_else(|| std::path::Path::new("."));
+
+    // Single entry point: the board names its chip; the chip names the core
+    // and owns the memory map. Read that definition before constructing the
+    // VM so Linux targets need no `--kernel`/`--mem-size` flags.
+    let chip_name = args
+        .chip
+        .as_deref()
+        .or_else(|| board_def.as_ref().and_then(|d| d.chip.as_deref()));
+    let chip_def = match chip_name {
+        Some(name) => match weas_sim::defs::load_chip_from(name, Some(board_base)) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("chip definition error: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
+    let elf_path = if let Some(path) = args.elf.clone() {
+        Some(path)
+    } else if let Some(asset) = board_def.as_ref().and_then(|d| d.elf.as_deref()) {
+        match resolve_board_path(asset, board_base) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
+
+    let elf_bytes = if let Some(path) = &elf_path {
         match std::fs::read(path) {
             Ok(b) => b,
             Err(e) => {
@@ -176,19 +250,43 @@ fn main() -> ExitCode {
         None
     };
 
-    let kernel = args.kernel.clone().unwrap_or_else(|| {
-        if elf_class == 64 && args.chip.is_none() {
-            "kernel/rv64imac.lua".to_string()
-        } else {
-            "kernel/rv32imac.lua".to_string()
+    let kernel_spec = args
+        .kernel
+        .clone()
+        .or_else(|| chip_def.as_ref().and_then(|d| d.kernel.clone()))
+        .or_else(|| board_def.as_ref().and_then(|d| d.kernel.clone()));
+    let kernel = if let Some(spec) = kernel_spec {
+        match resolve_kernel_spec(&spec, board_base) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
         }
-    });
+    } else {
+        let fallback = if elf_class == 64 && args.chip.is_none() {
+            "rv64imac"
+        } else {
+            "rv32imac"
+        };
+        match resolve_kernel_spec(fallback, board_base) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
 
     let needed = elf64.as_ref().map(|e| e.max_addr()).unwrap_or(0);
     // riscv-angel's CPU defaults to 10 MiB; vmlinux expects at least that.
     let min_mem = if elf_class == 64 { 10usize << 20 } else { 1usize << 20 };
     let default_mem = min_mem.max(needed as usize);
-    let mem_size = args.mem_size.unwrap_or(default_mem);
+    let mem_size = args
+        .mem_size
+        .or_else(|| chip_def.as_ref().and_then(|d| d.mem_size))
+        .or_else(|| board_def.as_ref().and_then(|d| d.mem_size))
+        .unwrap_or(default_mem);
 
     let mut machine = match Machine::with_mem_size(&kernel, mem_size) {
         Ok(m) => m,
@@ -199,10 +297,20 @@ fn main() -> ExitCode {
     };
     if let Some(chip) = &args.chip {
         if let Err(e) = machine.set_chip(chip) {
-            eprintln!("{e}");
+            eprintln!("chip definition error: {e}");
             return ExitCode::from(2);
         }
-        println!("chip: {chip} (Flash 256K @ 0x08000000, SRAM 64K @ 0x20000000, GPIO/USART/PFIC/timer)");
+        println!("chip: {} ({})", machine.chip_name(), chip);
+    }
+    if let Some(board) = &args.board {
+        if let Err(e) = machine.set_board(board) {
+            eprintln!("board definition error: {e}");
+            return ExitCode::from(2);
+        }
+        if args.chip.is_none() && !machine.chip_name().is_empty() {
+            println!("chip: {} (from board)", machine.chip_name());
+        }
+        println!("board: {} ({})", machine.board_name().unwrap_or("?"), board);
     }
     println!(
         "kernel: {} (xlen={}, {} instructions registered, mem={} bytes)",
@@ -212,7 +320,9 @@ fn main() -> ExitCode {
         mem_size
     );
 
-    let mut tohost = args.tohost;
+    let mut tohost = args
+        .tohost
+        .or_else(|| board_def.as_ref().and_then(|d| d.tohost));
     if let Some(e) = &elf32 {
         e.load(&mut machine);
         println!(
@@ -228,11 +338,16 @@ fn main() -> ExitCode {
         }
     } else if let Some(e) = &elf64 {
         e.load(&mut machine);
-        // riscv-angel writes the RAM size (MiB) to physical address 0 after
-        // loading the ELF; vmlinux reads it during bootmem setup.
-        machine.mem_write_bytes(0, &vec![0u8; 0x1000]);
-        let mib = (mem_size / (1 << 20)) as u32;
-        machine.mem_write_bytes(0, &mib.to_le_bytes());
+        // The boot header is part of the chip definition, not a CLI special case.
+        if let Some(addr) = chip_def.as_ref().and_then(|d| d.boot_header_addr) {
+            let unit = chip_def
+                .as_ref()
+                .map(|d| d.boot_header_unit)
+                .unwrap_or(1);
+            machine.mem_write_bytes(addr as u32, &vec![0u8; 0x1000]);
+            let units = (mem_size / unit as usize) as u32;
+            machine.mem_write_bytes(addr as u32, &units.to_le_bytes());
+        }
         println!(
             "ELF64: entry=0x{:016X}, segments={}",
             e.entry,
@@ -285,12 +400,13 @@ fn main() -> ExitCode {
     // is the terminal) there is no step budget, and Ctrl-C stops it.  Scripted
     // runs keep the historical 1M default.
     let interactive = console && std::io::stdin().is_terminal();
-    let max_steps = match args.max_steps {
+    let board_steps = board_def.as_ref().and_then(|d| d.max_steps);
+    let max_steps = match args.max_steps.or(board_steps) {
         Some(n) => n,
         None if interactive => u64::MAX,
         None => 1_000_000,
     };
-    if interactive && args.max_steps.is_none() {
+    if interactive && args.max_steps.is_none() && board_steps.is_none() {
         println!("console: stdin -> /dev/ttyHTIF0 (Ctrl-C to stop)");
     }
 
@@ -400,6 +516,9 @@ fn main() -> ExitCode {
                 machine.csr64(n),
                 width = hexw
             );
+        }
+        for (name, on) in machine.board_leds() {
+            println!("{:<8} = {}", name, if on { "ON" } else { "off" });
         }
     }
 

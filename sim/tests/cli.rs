@@ -205,3 +205,45 @@ fn cli_elf_symbol_tohost() {
         "stdout={stdout}"
     );
 }
+
+/// One `--board` selects the chip, which owns the RV64 kernel and memory map;
+/// the board owns the ELF image, console component and run budget.
+#[test]
+fn board_owned_vmlinux_profile() {
+    let out = Command::new(env!("CARGO_BIN_EXE_weas-sim"))
+        .args(["--board", "vmlinux", "--max-steps", "1"])
+        .output()
+        .expect("run weas-sim");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("chip: riscv64_angel (from board)"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("board: riscv-angel vmlinux (vmlinux)"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("rv64imac.lua"), "stdout={stdout}");
+    assert!(stdout.contains("mem=10485760 bytes"), "stdout={stdout}");
+    assert!(stdout.contains("ELF64: entry="), "stdout={stdout}");
+}
+
+/// A bare `.lua` board file name is resolved under `boards/`; the board
+/// script itself names the firmware, so no `--elf` flag is required.
+#[test]
+fn cli_board_lua_filename_self_contained() {
+    let out = Command::new(env!("CARGO_BIN_EXE_weas-sim"))
+        .args(["--board", "ch32v307_eval.lua", "--max-steps", "1"])
+        .output()
+        .expect("run weas-sim");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("board: CH32V307 Eval (ch32v307_eval.lua)"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("ELF32: entry="), "stdout={stdout}");
+}
