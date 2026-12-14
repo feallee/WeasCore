@@ -429,7 +429,7 @@ fn csrrsi_csrrci() {
 fn csr_unimplemented() {
     let mut mc = m();
     mc.set_csr(CSR_MTVEC, 0x100);
-    Program::new(0).w32(i_type(0x7C0, 0, 0x2, 1, 0x73)).load(&mut mc);
+    Program::new(0).w32(i_type(0x7FF, 0, 0x2, 1, 0x73)).load(&mut mc);
     mc.run(1).unwrap();
     assert_eq!(mc.csr(CSR_MCAUSE), 2);
     assert_eq!(mc.pc(), 0x100);

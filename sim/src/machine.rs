@@ -123,6 +123,9 @@ impl std::fmt::Debug for Access {
 /// State shared between the Rust driver and the Lua callbacks.
 pub struct Inner {
     pub mem: Vec<u8>,
+    /// Optional chip-level model (memory map + peripherals). When present,
+    /// guest physical accesses are dispatched to it before the flat RAM.
+    pub chip: Option<crate::chip::Chip>,
     /// CSR file indexed by number (`csr[i]`) plus a validity bitmask: the guest
     /// touches a handful of CSRs every instruction, and a hash lookup there
     /// showed up in boot profiles.
@@ -179,6 +182,7 @@ impl Inner {
     fn new(mem_size: usize, xlen: u8) -> Self {
         let mut inner = Inner {
             mem: vec![0u8; mem_size],
+            chip: None,
             csr: Box::new([0; CSR_SPACE]),
             csr_valid: Box::new([0; CSR_SPACE / 64]),
             priv_mode: 3,
@@ -243,6 +247,10 @@ impl Inner {
             // harmless; rejecting them makes the guest take an illegal-instruction
             // trap and kills init.
             CSR_FFLAGS, CSR_FRM, CSR_FCSR,
+            // WCH QingKe private CSRs, written by every CH32V30x startup file
+            // (pipeline config, interrupt nesting, fast interrupt vectoring).
+            // Rejecting them traps before `main` and the firmware loops forever.
+            0x7C0, 0x800, 0x804, 0xBC0,
         ] {
             inner.csr_set(reg, 0);
         }
@@ -486,7 +494,14 @@ impl Inner {
                 let cur = self.csr_get(n);
                 v = (cur & !writable & m) | (v & writable);
             }
-            CSR_MEPC | CSR_MTVEC => v &= !3, // IALIGN: bodies are 2-byte aligned
+            // RV32C: IALIGN=16, so `mepc` must keep 2-byte-aligned targets.
+            // Forcing 4-byte alignment turns `main` at 0x74A into 0x748,
+            // landing in the middle of a compressed instruction.
+            CSR_MEPC => v &= !1,
+            // mtvec's low bits are the vector mode. QingKe (CH32V30x) boots
+            // with base|3 and expects every trap to jump through the vector
+            // table; clearing them sends exceptions to the reset vector.
+            CSR_MTVEC => {}
             CSR_MCAUSE => {}
             L_STATUS if self.legacy => v = (v | SR_U64 | SR_S64) & M32 as u64,
             L_PTBR | L_FATC if self.legacy => self.flush_tlb(),
@@ -504,7 +519,15 @@ impl Inner {
         Ok(())
     }
 
-    fn mem_read_raw(&self, width: usize, addr: u64) -> std::result::Result<u64, u64> {
+    fn mem_read_raw(&mut self, width: usize, addr: u64) -> std::result::Result<u64, u64> {
+        // Chip mode: MMIO and the Flash/SRAM regions live inside the chip
+        // model, not in the flat RAM array used by the Linux/angel profile.
+        if let Some(chip) = &mut self.chip {
+            return match chip.read(width, addr) {
+                Some(v) => v,
+                None => Err(addr),
+            };
+        }
         let a = addr as usize;
         if a.checked_add(width).map_or(true, |end| end > self.mem.len()) {
             return Err(addr);
@@ -517,6 +540,12 @@ impl Inner {
     }
 
     fn mem_write_raw(&mut self, width: usize, addr: u64, value: u64) -> std::result::Result<(), u64> {
+        if let Some(chip) = &mut self.chip {
+            return match chip.write(width, addr, value) {
+                Some(v) => v,
+                None => Err(addr),
+            };
+        }
         let a = addr as usize;
         if a.checked_add(width).map_or(true, |end| end > self.mem.len()) {
             return Err(addr);
@@ -742,6 +771,31 @@ impl Inner {
         }
     }
 
+    /// Advance chip peripherals and take a pending interrupt as an async trap.
+    /// CH32 firmware installs a vector table in `mtvec`; `mcause` carries the
+    /// interrupt number with bit 31 set, which the QingKe `irq_handler` decodes.
+    fn tick_chip(&mut self, pc: u64) {
+        let Some(chip) = &mut self.chip else { return };
+        chip.tick();
+        let Some(irq) = chip.pending_irq() else { return };
+        // QingKe V4 fast interrupts are gated by mstatus.MIE only; firmware
+        // enables individual sources through PFIC ISER, not the standard
+        // `mie` CSR (there is no CLINT in these chips).
+        let mstatus = self.csr_get(CSR_MSTATUS);
+        if mstatus & MSTATUS_MIE == 0 {
+            return;
+        }
+        if self.trap.is_some() {
+            return;
+        }
+        self.csr_set(CSR_MIP, self.csr_get(CSR_MIP) | (1 << 11));
+        self.csr_set(CSR_MEPC, pc);
+        self.trap = Some((0x8000_0000 | irq as u64, irq as u64));
+        // Edge-triggered sources sample as pending once; the handler acks them
+        // through the peripheral status register, so drop our software copy.
+        self.chip.as_mut().unwrap().clear_pending(irq);
+    }
+
     fn do_mret(&mut self) -> u64 {
         if self.legacy {
             let mut s = self.csr_get(L_STATUS);
@@ -837,7 +891,11 @@ impl Machine {
                     let pc = (pc as u64) & m;
                     let mut i = inner.borrow_mut();
                     let idle = (pc & 0xFFFF_FFFF) == LEGACY_IDLE_PC;
-                    if !idle {
+                    // Bare-metal firmware legitimately spins in tight loops
+                    // (delay-by-polling a counter, `wfi`, idle `j .`).  The
+                    // legacy idle-PC heuristic would stop the run after 5
+                    // iterations, so it must not apply in chip mode.
+                    if !idle && i.chip.is_none() {
                         if pc == i.stuck_pc {
                             i.stuck += 1;
                             if i.stuck > 4 {
@@ -854,6 +912,9 @@ impl Machine {
                     i.instret += 1;
                     i.cycle += 1;
                     i.tick_timer();
+                    if !i.legacy {
+                        i.tick_chip(pc);
+                    }
                     Ok(i.trap.is_some() || i.halted)
                 })?,
             )?;
@@ -1469,7 +1530,7 @@ impl Machine {
         let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
         let mut inner = self.inner.borrow_mut();
         inner.csr_set(CSR_MCAUSE, cause & m);
-        inner.csr_set(CSR_MEPC, fault_pc & !3 & m);
+        inner.csr_set(CSR_MEPC, fault_pc & !1 & m);
         inner.csr_set(CSR_MTVAL, tval & m);
         let s = inner.csr_get(CSR_MSTATUS);
         let mut s = (s & !MSTATUS_MPIE) | ((s & MSTATUS_MIE) << 4);
@@ -1477,7 +1538,19 @@ impl Machine {
         s = (s & !MSTATUS_MPP) | ((inner.priv_mode & 3) << 11);
         inner.csr_set(CSR_MSTATUS, s & m);
         inner.priv_mode = 3;
-        self.pc = inner.csr_get(CSR_MTVEC) & !3 & m;
+        let mtvec = inner.csr_get(CSR_MTVEC);
+        self.pc = if inner.chip.is_some() && mtvec & 3 == 3 {
+            // QingKe V4F vector mode 3: the table at mtvec.base holds 32-bit
+            // handler *addresses*, not RISC-V jump instructions. Standard
+            // vectored mode (bit0 only) keeps the ISA semantics.
+            let entry = (mtvec & !3) + ((cause & 0x7F) << 2);
+            inner.mem_read_raw(4, entry & m).unwrap_or(0) & m
+        } else if cause & 0x8000_0000_0000_0000 != 0 && mtvec & 1 != 0 {
+            // Standard RISC-V vectored interrupt: instructions at base+4*cause.
+            ((mtvec & !3) + ((cause & 0x7F) << 2)) & m
+        } else {
+            mtvec & !3 & m
+        };
         self.dirty = true;
     }
 
@@ -1538,6 +1611,27 @@ impl Machine {
     }
 
     // --------------------------------------------------------------- helpers
+    /// Enable a chip-level model. Must be called before loading the firmware.
+    pub fn set_chip(&mut self, name: &str) -> Result<(), String> {
+        match name {
+            "ch32v307" | "ch32v307vct6" => {
+                self.inner.borrow_mut().chip = Some(crate::chip::Chip::new());
+                self.set_pc(0x0800_0000);
+                Ok(())
+            }
+            other => Err(format!("unknown chip: {other}")),
+        }
+    }
+
+    pub fn has_chip(&self) -> bool {
+        self.inner.borrow().chip.is_some()
+    }
+
+    /// Transmitted bytes from the chip's USART1, for diagnostics/tests.
+    pub fn chip_tx_bytes(&self) -> Vec<u8> {
+        self.inner.borrow().chip.as_ref().map(|c| c.tx_bytes().to_vec()).unwrap_or_default()
+    }
+
     pub fn xlen(&self) -> u8 {
         self.xlen
     }
@@ -1643,8 +1737,14 @@ impl Machine {
     }
 
     pub fn mem_write_bytes64(&mut self, addr: u64, data: &[u8]) {
-        let a = addr as usize;
         let mut inner = self.inner.borrow_mut();
+        if let Some(chip) = &mut inner.chip {
+            for (i, b) in data.iter().enumerate() {
+                let _ = chip.write(1, addr + i as u64, *b as u64);
+            }
+            return;
+        }
+        let a = addr as usize;
         let end = (a + data.len()).min(inner.mem.len());
         if a < end {
             inner.mem[a..end].copy_from_slice(&data[..end - a]);
@@ -1656,8 +1756,15 @@ impl Machine {
     }
 
     pub fn mem_read_bytes64(&self, addr: u64, len: usize) -> Vec<u8> {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(chip) = &mut inner.chip {
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(chip.read(1, addr + i as u64).unwrap_or(Ok(0)).unwrap_or(0) as u8);
+            }
+            return out;
+        }
         let a = addr as usize;
-        let inner = self.inner.borrow();
         let start = a.min(inner.mem.len());
         let end = a.saturating_add(len).min(inner.mem.len());
         if start >= end {

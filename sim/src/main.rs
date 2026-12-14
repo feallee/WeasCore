@@ -60,6 +60,7 @@ fn tracing() -> bool {
 }
 
 struct Args {
+    chip: Option<String>,
     kernel: Option<String>,
     elf: Option<String>,
     bin: Option<String>,
@@ -76,6 +77,7 @@ struct Args {
 
 fn parse_args() -> Args {
     let mut a = Args {
+        chip: None,
         kernel: None,
         elf: None,
         bin: None,
@@ -90,6 +92,7 @@ fn parse_args() -> Args {
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--chip" => a.chip = it.next(),
             "--kernel" => a.kernel = it.next(),
             "--elf" => a.elf = it.next(),
             "--bin" => a.bin = it.next(),
@@ -110,7 +113,7 @@ fn parse_args() -> Args {
             }
             "-h" | "--help" => {
                 println!(
-                    "weas-sim [--kernel PATH] (--elf PATH | --bin PATH [--bin-addr ADDR])\n         [--mem-size BYTES] [--tohost ADDR] [--max-steps N] [--dump] [--dump-mem ADDR LEN]"
+                    "weas-sim [--chip ch32v307] [--kernel PATH] (--elf PATH | --bin PATH [--bin-addr ADDR])\n         [--mem-size BYTES] [--tohost ADDR] [--max-steps N] [--dump] [--dump-mem ADDR LEN]\n\n--chip enables a chip-level model (Flash/SRAM map + GPIO/USART/PFIC/timer)."
                 );
                 std::process::exit(0);
             }
@@ -174,7 +177,7 @@ fn main() -> ExitCode {
     };
 
     let kernel = args.kernel.clone().unwrap_or_else(|| {
-        if elf_class == 64 {
+        if elf_class == 64 && args.chip.is_none() {
             "kernel/rv64imac.lua".to_string()
         } else {
             "kernel/rv32imac.lua".to_string()
@@ -194,6 +197,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(chip) = &args.chip {
+        if let Err(e) = machine.set_chip(chip) {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+        println!("chip: {chip} (Flash 256K @ 0x08000000, SRAM 64K @ 0x20000000, GPIO/USART/PFIC/timer)");
+    }
     println!(
         "kernel: {} (xlen={}, {} instructions registered, mem={} bytes)",
         kernel,

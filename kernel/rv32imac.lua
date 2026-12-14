@@ -596,6 +596,22 @@ insn{
   exec  = function(f) wr(f.xd, f.imm) end,
 }
 
+-- c.addi16sp shares funct3=011 with c.lui; when bits[11:7]=00010 it is the
+-- stack-pointer adjustment, not LUI. The 10-bit immediate is a scrambled
+-- 6-bit field in bits[12] and [6:2] (low four bits are implicitly zero).
+insn{
+  name  = "c.addi16sp",
+  match = 0x00006101, mask = 0x0000EF83, len = 16,
+  vars  = { b12={12,12}, b6={6,6}, b5={5,5}, b4={4,4}, b3={3,3}, b2={2,2} },
+  exec  = function(f)
+    local n = BOR(BOR(BOR(BOR(BOR(LSHIFT(f.b12,5), LSHIFT(f.b4,4)),
+              LSHIFT(f.b3,3)), LSHIFT(f.b5,2)), LSHIFT(f.b2,1)), f.b6)
+    local imm = LSHIFT(n, 4)
+    if BAND(imm, 0x200) ~= 0 then imm = BOR(imm, 0xFFFFFC00) end
+    wr(2, rd(2) + imm)
+  end,
+}
+
 insn{
   name  = "c.lui",
   match = 0x00006001, mask = 0x0000E003, len = 16,
