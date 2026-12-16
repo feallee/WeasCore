@@ -1,19 +1,23 @@
 # 内核 Lua 脚本
 
-**一个内核 = 一个 `.lua` 文件**（`rv32imac.lua`），暴露唯一入口：
+**一个内核 = 一个自包含 `.lua` 文件**（`rv32imac.lua` / `rv64imac.lua`）：声明 profile、指令表、以及单步函数 `step()`。没有共享模块；每条指令的行为辅助函数都写在同一个文件顶部，基于宿主提供的方法对象实现，方便直接理解、修改和校正。
 
 ```lua
-step()       -- 取指 + 译码 + 执行 + 推进 PC（唯一入口，宿主循环调用）
+profile{ ... }       -- 声明内核配置，直接调用宿主 profile(t)
+insns = { insn{...}, ... }
+step()               -- 取指 + 译码 + 执行 + 推进 PC（宿主循环调用）
+isa_count()          -- 指令条数（宿主做一致性校验）
+disasm(word[, len])  -- 反汇编，返回汇编字符串或 nil
 ```
 
-取指、判长、译码、执行、PC 推进全在 Lua 内完成；脚本不持有模拟状态，全部通过宿主注入的全局访问。
+取指、判长、译码、执行、PC 推进全在 Lua 内完成；脚本不持有架构状态，全部通过宿主注入的对象/全局访问。
 
 ## 1. profile（内核"是什么"）
 
-内核脚本把 profile 作为唯一声明源传给 `common.isa()`；`isa()` 再转发给宿主的 `profile(t)`，并从中推导 `xlen` / 旧版 ABI，因此位宽只写一次：
+每个内核文件用一次 `profile{...}` 声明配置，直接调用宿主的 `profile(t)`；宿主据此设置位宽与旧版 ABI（并暴露 `legacy` 给脚本）：
 
 ```lua
-require("common").isa{
+profile{
   name       = "rv32imac",
   xlen       = 32,                    -- 32 | 64（唯一来源）
   nreg       = 32,                    -- 16 (RV32E) | 32
@@ -34,58 +38,70 @@ require("common").isa{
 | `extensions` | 声明实现的指令集（用于校验，缺实现即报错） |
 | `csr` | 标准 CSR 集；**自定义 CSR 由芯片层注入** |
 
-## 2. 宿主注入的全局
+## 2. 宿主注入的对象与全局
 
 | 名称 | 说明 |
 |---|---|
-| `X[i]` | 寄存器堆；`X[0]` 写入被丢弃；值按 32 位掩码 |
+| `X:read(i)` / `X:write(i, lo[, hi])` | 整数寄存器对象；`read` 返回 32 位半字 `(lo, hi)`，`write` 按半字写入；`i=0` 读恒零、写丢弃 |
+| `FR:read(i)` / `FR:write(i, v)` | 浮点寄存器对象；值为 Lua double |
 | `pc` | 当前 PC（脚本读，用于取指与相对寻址） |
 | `set_pc(v)` | 写 PC（唯一出口） |
-| `Mem:read(w, a)` / `Mem:write(w, a, v)` | 内存访问；**必须支持 `w = 2` 的 2 字节读**（脚本取指用）；小端；故障抛 trap |
-| `Csr:read(n)` / `Csr:write(n, v)` | CSR 访问；含权限检查 |
+| `Mem:read(w, a)` / `Mem:write(w, a, v)` / `Mem:write64(a, lo, hi)` / `Mem:words64(a)` / `Mem:fetch(pc)` | 内存访问；小端；故障抛 trap |
+| `Csr:read(n)` / `Csr:write(n, lo[, hi])` / `Csr:words64(n)` | CSR 访问；含权限检查；64 位值按半字传递 |
 | `raise(cause)` | 抛异常并中止本指令 |
-| `mret()` / `wfi()` | 特权切换 / 空闲提示（Env 层单点实现） |
-| `profile(t)` | 声明内核配置（脚本经 `common.isa()` 间接调用） |
+| `mret()` / `wfi()` | 特权切换 / 空闲提示 |
+| `profile(t)` | 声明内核配置（脚本直接调用）；同时设置宿主侧 `legacy` 全局 |
+| `legacy` | 由宿主根据 profile 的 `abi` 设置，脚本据此选择 32/64 位 PC 语义 |
+| `run(n)` | 由宿主注入的批量循环，内部驱动 `step()` 并调用 `tick(pc)` |
 
 ## 3. 指令定义
 
 每条指令自包含编码 + 字段 + 行为，无外部编码表：
 
 ```lua
-insn{ name, match, mask, len?, vars, exec }
+insn{ name, asm, match, mask, len?, vars, exec }
 ```
 
 ```lua
-insn{ name = "add", match = 0x00000033, mask = 0xFE00707F,
-  vars = R,
+insn{ name = "add", asm = "add %xd, %xs1, %xs2",
+  match = 0x00000033, mask = 0xFE00707F,
+  vars = { xs2 = {24,20}, xs1 = {19,15}, xd = {11,7} },
   exec = function(f) wr(f.xd, rd(f.xs1) + rd(f.xs2)) end }
 ```
 
 | 字段 | 说明 |
 |---|---|
 | `name` | 指令名（注册键） |
+| `asm` | 反汇编模板；`%字段` 对应 `vars` 字段名，`x` 开头输出 `xN`，前置 `f` 输出 `fN`（浮点），其余输出数值；有符号字段按有符号输出 |
 | `match` / `mask` | 32 位十六进制值；`word & mask == match` 即命中 |
 | `len` | `16` 表示压缩指令，省略为 32 位 |
-| `vars` | 字段名 → 位段规格；名字即 `exec(f)` 里的 `f.<name>` |
+| `vars` | 每条指令显式内联的字段名 → 位段规格；名字即 `exec(f)` 里的 `f.<name>`，不引用共享字段组 |
 | `exec` | 行为函数 |
 | `jumps` | `true` 表示该指令自己 `set_pc`（分支/跳转/mret），`step` 不再推进
 
 编码值由 UDB 的 `match` 位串换算而来（`1`/`0` 位进 `mask`，`1` 位进 `match`），手写时按 RISC-V 编码规范填即可。
 
+反汇编入口：`disasm(word[, len])` 返回汇编字符串，未命中返回 `nil`；`len` 传 `2`/`16` 指定压缩指令，省略则按 `word` 低两位判断。
+
 ### 统一模板（增删改只需动一个块）
 
-每条指令固定 5 行，字段对齐：
+每条指令采用固定结构、字段对齐：
 
 ```lua
 insn{
   name  = "add",                              -- 指令名（唯一）
+  asm   = "add %xd, %xs1, %xs2",              -- 反汇编模板
   match = 0x00000033, mask = 0xFE00707F,      -- 编码（压缩指令加 len = 16）
-  vars  = R,                                  -- 字段组模板或内联字段表
+  vars  = {                                   -- 显式内联，不引用共享组
+    xs2  = {24,20},
+    xs1  = {19,15},
+    xd   = {11,7},
+  },
   exec  = function(f) ... end,                -- 行为
 }
 ```
 
-- **增加**：复制任一 `insn{}` 块，改五项；字段优先复用 `R/I/S/B/J/U/CSR/CSRI`，特殊字段内联
+- **增加**：复制任一 `insn{}` 块，改六项；`vars` 一律显式内联位段，便于单独修改与校正
 - **删除**：整块删掉，无其他引用
 - **修改**：只改块内字段
 - **跳转类**：加 `jumps = true`，并确保 `exec` 内调用 `set_pc`（否则 PC 停住）

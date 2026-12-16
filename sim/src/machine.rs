@@ -2,8 +2,8 @@
 //!
 //! The Lua kernel owns fetch / decode / execute. This module owns every bit of
 //! architectural state the kernel touches through host-injected globals:
-//! `X` (register file, a Lua table), `pc`, `Mem`, `Csr`, `raise`, `set_pc`,
-//! `mret`, `wfi`.
+//! `X` / `FR` (register files with `read`/`write` methods), `pc`, `Mem`, `Csr`,
+//! `raise`, `set_pc`, `mret`, `wfi`.
 
 use std::cell::{Cell, RefCell};
 use std::io::Write;
@@ -872,12 +872,80 @@ impl Machine {
         let inner = Rc::new(RefCell::new(Inner::new(mem_size, XLEN32)));
         let g = lua.globals();
 
-        // Register file: X[0..31] as a Lua table (kernel uses X[1..31]).
+        // Register file as an object with methods.  Numeric slots X[0..31]
+        // hold the exact i64 value for the host<->Lua sync path; `read`/`write`
+        // are the only API the kernel scripts use.  `read` returns two 32-bit
+        // halves (lo, hi) so a Lua double never silently rounds a 64-bit
+        // register; `write` accepts (lo[, hi]).  x0 reads as zero and discards
+        // writes.
         let xt = lua.create_table()?;
         for i in 0..32i64 {
             xt.set(i, 0i64)?;
         }
+        // XLO/XHI hold the exact 32-bit halves; the host sync keeps them in
+        // step with X[i].  X:read/write expose them to the kernel as the
+        // canonical register API (x0 is hardwired to zero).
+        let xlot = lua.create_table()?;
+        let xhit = lua.create_table()?;
+        for i in 0..32i64 {
+            xlot.set(i, 0i64)?;
+            xhit.set(i, 0i64)?;
+        }
+        {
+            let xl_read = xlot.clone();
+            let xh_read = xhit.clone();
+            xt.set(
+                "read",
+                lua.create_function(move |_, (_t, i): (Table, i64)| -> LuaResult<(i64, i64)> {
+                    if i == 0 {
+                        return Ok((0, 0));
+                    }
+                    let lo: i64 = xl_read.get(i)?;
+                    let hi: i64 = xh_read.get(i)?;
+                    Ok((lo, hi))
+                })?,
+            )?;
+            let xl = xlot.clone();
+            let xh = xhit.clone();
+            xt.set(
+                "write",
+                lua.create_function(
+                    move |_, (t, i, lo, hi): (Table, i64, i64, Option<i64>)| -> LuaResult<()> {
+                        if i == 0 {
+                            return Ok(());
+                        }
+                        let lo = lo & M32 as i64;
+                        let hi = hi.unwrap_or(0) & M32 as i64;
+                        xl.set(i, lo)?;
+                        xh.set(i, hi)?;
+                        let raw = (lo as u64) | ((hi as u64) << 32);
+                        t.set(i, raw as i64)?;
+                        Ok(())
+                    },
+                )?,
+            )?;
+        }
         g.set("X", xt)?;
+        g.set("XLO", xlot)?;
+        g.set("XHI", xhit)?;
+
+        // Floating-point registers hold Lua doubles; FR:read/write hide the
+        // table indexing and give x0-style zero-on-unset semantics.
+        let frt = lua.create_table()?;
+        frt.set(
+            "read",
+            lua.create_function(|_, (t, i): (Table, i64)| -> LuaResult<f64> {
+                Ok(t.get::<f64>(i).unwrap_or(0.0))
+            })?,
+        )?;
+        frt.set(
+            "write",
+            lua.create_function(|_, (t, i, v): (Table, i64, f64)| -> LuaResult<()> {
+                t.set(i, v)?;
+                Ok(())
+            })?,
+        )?;
+        g.set("FR", frt)?;
         g.set("pc", 0i64)?;
 
         // `profile` carries xlen and ABI from the kernel script.
@@ -887,19 +955,21 @@ impl Machine {
             let inner = inner.clone();
             g.set(
                 "profile",
-                lua.create_function(move |_, t: Table| -> LuaResult<()> {
+                lua.create_function(move |lua, t: Table| -> LuaResult<()> {
                     let x: i64 = t.get("xlen").unwrap_or(32);
                     xlen_cell.set(if x == 64 { XLEN64 } else { XLEN32 });
                     let abi: String = t.get("abi").unwrap_or_default();
                     let legacy = abi == "angel";
                     legacy_cell.set(legacy);
                     inner.borrow_mut().set_legacy(legacy);
+                    // Kernels read `legacy` right after calling profile().
+                    let _ = lua.globals().set("legacy", legacy);
                     Ok(())
                 })?,
             )?;
         }
         // tick(pc) — per-instruction host hook used by the batched `run`
-        // entry point in kernel/common.lua: services the legacy timer, detects
+        // entry point injected by the host: services the legacy timer, detects
         // a wedged PC, and tells Lua to hand control back to the host when a
         // trap is pending.
         {
@@ -1185,23 +1255,28 @@ impl Machine {
         }
         g.set("Csr", csr_tbl)?;
 
-        // Load the Lua kernel. Let `require("kernel.common")` resolve next to
-        // the chosen kernel file regardless of the process working directory.
-        let package: Table = g.get("package")?;
-        let old_path: String = package.get("path").unwrap_or_default();
-        let kernel_dir = kernel_path
-            .as_ref()
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut new_path = kernel_dir.join("?.lua").to_string_lossy().replace('\\', "/");
-        new_path.push(';');
-        new_path.push_str(&old_path);
-        package.set("path", new_path)?;
-
+        // The kernel is self-contained: it declares its profile, instruction
+        // table and step() in one file.  No module path setup is needed.
         let src = std::fs::read_to_string(kernel_path.as_ref())
             .map_err(|e| mlua::Error::RuntimeError(format!("cannot read kernel: {e}")))?;
         lua.load(&src).exec()?;
+
+        // The batched `run(n)` loop is host-provided; it drives the kernel's
+        // step() and calls tick(pc) once per instruction.
+        lua.load(
+            r#"
+            run = function(n)
+              local i = 0
+              while i < n do
+                step()
+                i = i + 1
+                if tick and tick(pc) then break end
+              end
+              return i
+            end
+            "#,
+        )
+        .exec()?;
 
         let xlen = xlen_cell.get();
         let legacy = legacy_cell.get();
