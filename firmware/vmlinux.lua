@@ -1,3 +1,5 @@
+-- Copyright (C) weas.top team. All rights reserved.
+
 -- Single-entry board script for the riscv-angel Linux vmlinux image.
 -- It follows the same assembly equation as every other target:
 --   board -> chip -> (kernel + memory + peripherals)

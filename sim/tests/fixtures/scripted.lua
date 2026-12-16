@@ -1,3 +1,5 @@
+-- Copyright (C) weas.top team. All rights reserved.
+
 -- Minimal chip whose peripheral read/write behaviour is implemented in Lua.
 return {
   name = "Scripted",

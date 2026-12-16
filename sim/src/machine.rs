@@ -1,3 +1,5 @@
+// Copyright (C) weas.top team. All rights reserved.
+
 //! Host-side architectural state + the bridge that embeds `kernel/rv32imac.lua`.
 //!
 //! The Lua kernel owns fetch / decode / execute. This module owns every bit of
@@ -957,17 +959,24 @@ impl Machine {
                 "profile",
                 lua.create_function(move |lua, t: Table| -> LuaResult<()> {
                     let x: i64 = t.get("xlen").unwrap_or(32);
-                    xlen_cell.set(if x == 64 { XLEN64 } else { XLEN32 });
+                    let xlen = if x == 64 { XLEN64 } else { XLEN32 };
+                    xlen_cell.set(xlen);
                     let abi: String = t.get("abi").unwrap_or_default();
                     let legacy = abi == "angel";
                     legacy_cell.set(legacy);
                     inner.borrow_mut().set_legacy(legacy);
                     // Kernels read `legacy` right after calling profile().
-                    let _ = lua.globals().set("legacy", legacy);
+                    lua.globals().set("legacy", legacy)?;
+                    // The `env` helper object is installed by `require("common").isa{...}`,
+                    // which calls this profile primitive first and then builds `env`
+                    // for `xlen` (see `kernel/common.lua`).
                     Ok(())
                 })?,
             )?;
         }
+        // Register the shared ISA module so `require("common")` works inside
+        // the kernel script without touching the filesystem.
+        crate::helpers::register(&lua)?;
         // tick(pc) — per-instruction host hook used by the batched `run`
         // entry point injected by the host: services the legacy timer, detects
         // a wedged PC, and tells Lua to hand control back to the host when a
@@ -1255,11 +1264,15 @@ impl Machine {
         }
         g.set("Csr", csr_tbl)?;
 
-        // The kernel is self-contained: it declares its profile, instruction
-        // table and step() in one file.  No module path setup is needed.
+        // The kernel script only declares its ISA and instruction table; the
+        // decode/step/disasm engine lives in the shared `common` module.  After
+        // the script registers its insns, ask the module to build the engine
+        // and expose step/isa_count/isa_has/disasm as globals (what the host
+        // loops and tooling consume).
         let src = std::fs::read_to_string(kernel_path.as_ref())
             .map_err(|e| mlua::Error::RuntimeError(format!("cannot read kernel: {e}")))?;
         lua.load(&src).exec()?;
+        lua.load(r#"require("common").install()"#).exec()?;
 
         // The batched `run(n)` loop is host-provided; it drives the kernel's
         // step() and calls tick(pc) once per instruction.

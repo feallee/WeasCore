@@ -1,3 +1,5 @@
+// Copyright (C) weas.top team. All rights reserved.
+
 //! L1 指令正确性验证：RV32I + M + A + C + Zicsr 语义。
 //!
 //! 用 Rust 宿主驱动 kernel/rv32imac.lua，逐条真实执行机器码，检查寄存器、

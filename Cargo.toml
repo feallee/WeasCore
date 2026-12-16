@@ -1,3 +1,5 @@
+# Copyright (C) weas.top team. All rights reserved.
+
 [workspace]
 resolver = "2"
 members = ["sim"]

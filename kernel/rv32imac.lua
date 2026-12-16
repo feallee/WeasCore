@@ -1,18 +1,25 @@
+-- Copyright (C) weas.top team. All rights reserved.
+
 -- ============================================================================
 -- rv32imac kernel — RV32IMAC + Zicsr + system, self-contained
 --
--- This file declares its profile, its instruction table and step().  There is
--- no shared module: every helper used by exec is defined here, on top of the
--- host-provided objects X / FR / Mem / Csr and the functions raise / set_pc /
--- mret / wfi.  Integer bit ops use LuaJIT's `bit.*`.
+-- This file is purely the ISA declaration + instruction table.  Everything
+-- else (the arithmetic/bit helpers, the `insn` validator, and the whole
+-- decode/step/disasm engine) lives in the shared module `kernel/common.lua`
+-- (loaded with `require("common")`; see `sim/src/helpers.rs`).  `isa{...}`
+-- declares this ISA's parameters and installs the `env` helpers; the host then
+-- calls `common.install()` to build the engine from the table below.
 --
--- Host API used here:
---   X:read(i)     -> lo, hi (32-bit halves; RV32 uses lo)
---   X:write(i, lo[, hi])
---   Mem:read(w,a) / write(w,a,v) / fetch(pc)
---   Csr:read(n) / write(n, lo[, hi])
---   raise(cause) / set_pc(target) / mret() / wfi()
---   profile(t)    called once below with this ISA's parameters
+-- Host access: instruction exec reaches everything through `env` only —
+--   registers  env.rd / env.wr
+--   PC         env.getpc / env.setpc
+--   memory     env.mem_read / env.mem_write
+--   CSR        env.csr_read / env.csr_write
+--   actions    env.raise / env.mret / env.wfi
+--   helpers    env.band / env.sext / env.mul* / env.idiv* / env.br /
+--              env.amo / env.MASK / ...
+-- The raw host objects (X / FR / Mem / Csr / pc / set_pc / ...) are private to
+-- `common.lua`; instruction scripts never reference them directly.
 --
 -- ==== 指令增删改指南 ====
 --   增加：复制任一 insn{...} 块，改 name / asm / match / mask / vars / exec 六项。
@@ -22,7 +29,7 @@
 --   asm ：反汇编模板；%字段 对应 vars 字段名，x 开头输出 xN，前置 f 输出 fN。
 -- ============================================================================
 
-profile{
+require("common").isa{
   name       = "rv32imac",
   xlen       = 32,
   nreg       = 32,
@@ -34,164 +41,15 @@ profile{
 }
 
 -- ---------------------------------------------------------------------------
--- Instruction behaviour helpers (RV32).  All arithmetic is exact 32-bit.
+-- Instruction-behaviour helpers are exposed by the host as the object `env`
+-- (env.band / env.rd / env.wr / env.sext / env.mul* / env.idiv* / env.amo / env.MASK / ...),
+-- from the shared module `kernel/common.lua`, installed by `isa{...}` at load
+-- time (see `sim/src/helpers.rs`).  This script defines none of them locally.
 -- ---------------------------------------------------------------------------
--- LuaJIT bit.* returns signed int32; wrap to unsigned [0, 2^32) so values
--- compare equal to the positive `match`/`mask` literals in the table.
-local function ub(x) return x >= 0 and x or x + 0x100000000 end
-local band, bor, bxor = function(a, b, ...) return ub(bit.band(a, b, ...)) end,
-                       function(a, b, ...) return ub(bit.bor(a, b, ...)) end,
-                       function(a, b, ...) return ub(bit.bxor(a, b, ...)) end
-local bnot = function(a) return ub(bit.bnot(a)) end
-local lshift = function(a, n) return ub(bit.lshift(a, n)) end
-local rshift = function(a, n) return ub(bit.rshift(a, n)) end
-
-local BAND, BOR, BXOR, BNOT = band, bor, bxor, bnot
-local LSHIFT, RSHIFT = lshift, rshift
-
-local MASK = 0xFFFFFFFF
-local SIGN = 0x80000000
-
--- Register access through host methods.  X:read returns (lo, hi); RV32 uses lo.
-local function rd(i) if i == 0 then return 0 end local lo = X:read(i) return lo end
-local function wr(i, v) X:write(i, band(v, MASK)) end
-
-local function sext(v, bits)
-  local m = lshift(1, bits - 1)
-  v = band(v, lshift(1, bits) - 1)
-  if band(v, m) ~= 0 then v = bor(v, bnot(lshift(1, bits) - 1)) end
-  return band(v, MASK)
-end
-local function signed(v) return band(v, SIGN) ~= 0 and (v - 0x100000000) or v end
-local function sra(v, n)
-  n = band(n, 31)
-  if n == 0 then return band(v, MASK) end
-  if band(v, SIGN) ~= 0 then return band(bor(rshift(v, n), lshift(MASK, 32 - n)), MASK) end
-  return band(rshift(v, n), MASK)
-end
-
-local function mul32(a, b)
-  local a0, a1 = a % 0x10000, math.floor(a / 0x10000)
-  local b0, b1 = b % 0x10000, math.floor(b / 0x10000)
-  local mid = (a1 * b0 + a0 * b1) % 0x10000
-  return band(a0 * b0 + mid * 0x10000, MASK)
-end
-local function mulhu(a, b)
-  local a0, a1 = a % 0x10000, math.floor(a / 0x10000)
-  local b0, b1 = b % 0x10000, math.floor(b / 0x10000)
-  local p00, p01, p10, p11 = a0 * b0, a0 * b1, a1 * b0, a1 * b1
-  local mid = math.floor(p00 / 0x10000) + (p01 % 0x10000) + (p10 % 0x10000)
-  return band(p11 + math.floor(p01 / 0x10000) + math.floor(p10 / 0x10000)
-    + math.floor(mid / 0x10000), MASK)
-end
-local function mulh(a, b)
-  local hi = mulhu(a, b)
-  if signed(a) < 0 then hi = band(hi - b, MASK) end
-  if signed(b) < 0 then hi = band(hi - a, MASK) end
-  return hi
-end
-local function mulhsu(a, b)
-  local hi = mulhu(a, b)
-  if signed(a) < 0 then hi = band(hi - b, MASK) end
-  return hi
-end
-local function idivq(sa, sb)
-  local q = math.floor(sa / sb)
-  if (sa % sb) ~= 0 and ((sa < 0) ~= (sb < 0)) then q = q + 1 end
-  return q
-end
-local function idiv(a, b)
-  if b == 0 then return MASK end
-  local sa, sb = signed(a), signed(b)
-  if sa == -0x80000000 and sb == -1 then return 0x80000000 end
-  return band(idivq(sa, sb), MASK)
-end
-local function idivu(a, b) if b == 0 then return MASK end return math.floor(a / b) end
-local function irem(a, b)
-  if b == 0 then return a end
-  local sa, sb = signed(a), signed(b)
-  if sa == -0x80000000 and sb == -1 then return 0 end
-  return band(sa - mul32(idivq(sa, sb), sb), MASK)
-end
-local function iremu(a, b) if b == 0 then return a end return a % b end
-
--- Branch / jump: PC arithmetic is 32-bit in RV32.
-local function br(f, cond)
-  if cond then set_pc(band(pc + f.imm, MASK)) else set_pc(band(pc + 4, MASK)) end
-end
-
--- LR/SC reservation (single hart, conservative: any store clears it).
-local lr_addr = nil
-local function amo(f, op)
-  local a = rd(f.xs1)
-  if band(a, 3) ~= 0 then raise(6) end
-  local old = Mem:read(4, a)
-  local v = rd(f.xs2)
-  local new
-  if     op == "add"  then new = band(old + v, MASK)
-  elseif op == "xor"  then new = bxor(old, v)
-  elseif op == "and"  then new = band(old, v)
-  elseif op == "or"   then new = bor(old, v)
-  elseif op == "swap" then new = v
-  elseif op == "min"  then new = signed(old) < signed(v) and old or v
-  elseif op == "max"  then new = signed(old) > signed(v) and old or v
-  elseif op == "minu" then new = old < v and old or v
-  elseif op == "maxu" then new = old > v and old or v
-  end
-  Mem:write(4, a, new)
-  wr(f.xd, old)
-  lr_addr = nil
-end
-local function lr(f)
-  local a = rd(f.xs1)
-  if band(a, 3) ~= 0 then raise(4) end
-  lr_addr = a
-  wr(f.xd, Mem:read(4, a))
-end
-local function sc(f)
-  local a = rd(f.xs1)
-  if band(a, 3) ~= 0 then raise(6) end
-  if lr_addr == a then Mem:write(4, a, rd(f.xs2)); wr(f.xd, 0)
-  else wr(f.xd, 1) end
-  lr_addr = nil
-end
 
 -- ---------------------------------------------------------------------------
 -- Instruction table
 -- ---------------------------------------------------------------------------
-local insns = {}
-local seen_name, seen_enc = {}, {}
-local function insn(t)
-  local name = t.name
-  assert(type(name) == "string" and name ~= "", "insn: missing name")
-  assert(not seen_name[name], "duplicate insn name: " .. name)
-  assert(type(t.asm) == "string" and t.asm ~= "", name .. ": missing asm")
-  assert(type(t.exec) == "function", name .. ": exec must be a function")
-  local len = t.len or 32
-  assert(len == 16 or len == 32, name .. ": len must be 16 or 32")
-  local hi_mask = 2 ^ len - 1
-  assert(t.match and t.mask, name .. ": missing match/mask")
-  assert(band(t.match, hi_mask) == t.match, name .. ": match out of range")
-  assert(band(t.mask, hi_mask) == t.mask, name .. ": mask out of range")
-  assert(band(band(t.match, bnot(t.mask)), hi_mask) == 0,
-    name .. ": match has bits outside mask")
-  local enc_key = tostring(len) .. ":" .. string.format("%X/%X", t.match, t.mask)
-  assert(not seen_enc[enc_key], "duplicate encoding: " .. name)
-  seen_enc[enc_key] = name
-  if t.vars then
-    for fname, spec in pairs(t.vars) do
-      local segs = type(spec[1]) == "table" and spec or { spec }
-      for _, sg in ipairs(segs) do
-        assert(type(sg) == "table" and #sg >= 2, name .. "." .. fname .. ": bad segment")
-        assert(sg[1] >= sg[2] and sg[1] <= len - 1 and sg[2] >= 0,
-          name .. "." .. fname .. ": bit range out of bounds")
-      end
-    end
-  end
-  seen_name[name] = true
-  insns[#insns + 1] = t
-end
-
 insn{
   name  = "add",
   asm   = "add %xd, %xs1, %xs2",
@@ -201,7 +59,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, rd(f.xs1) + rd(f.xs2)) end,
+  exec  = function(f) env.wr(f.xd, env.rd(f.xs1) + env.rd(f.xs2)) end,
 }
 insn{
   name  = "sub",
@@ -212,7 +70,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, rd(f.xs1) - rd(f.xs2)) end,
+  exec  = function(f) env.wr(f.xd, env.rd(f.xs1) - env.rd(f.xs2)) end,
 }
 insn{
   name  = "sll",
@@ -223,7 +81,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, LSHIFT(rd(f.xs1), BAND(rd(f.xs2), 31))) end,
+  exec  = function(f) env.wr(f.xd, env.LSHIFT(env.rd(f.xs1), env.BAND(env.rd(f.xs2), 31))) end,
 }
 insn{
   name  = "slt",
@@ -234,7 +92,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, signed(rd(f.xs1)) < signed(rd(f.xs2)) and 1 or 0) end,
+  exec  = function(f) env.wr(f.xd, env.signed(env.rd(f.xs1)) < env.signed(env.rd(f.xs2)) and 1 or 0) end,
 }
 insn{
   name  = "sltu",
@@ -245,7 +103,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, rd(f.xs1) < rd(f.xs2) and 1 or 0) end,
+  exec  = function(f) env.wr(f.xd, env.rd(f.xs1) < env.rd(f.xs2) and 1 or 0) end,
 }
 insn{
   name  = "xor",
@@ -256,7 +114,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BXOR(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.BXOR(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "srl",
@@ -267,7 +125,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, RSHIFT(rd(f.xs1), BAND(rd(f.xs2), 31))) end,
+  exec  = function(f) env.wr(f.xd, env.RSHIFT(env.rd(f.xs1), env.BAND(env.rd(f.xs2), 31))) end,
 }
 insn{
   name  = "sra",
@@ -278,7 +136,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sra(rd(f.xs1), BAND(rd(f.xs2), 31))) end,
+  exec  = function(f) env.wr(f.xd, env.sra(env.rd(f.xs1), env.BAND(env.rd(f.xs2), 31))) end,
 }
 insn{
   name  = "or",
@@ -289,7 +147,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BOR(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.BOR(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "and",
@@ -300,7 +158,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BAND(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.BAND(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "mul",
@@ -311,7 +169,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, mul32(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.mul32(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "mulh",
@@ -322,7 +180,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, mulh(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.mulh(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "mulhsu",
@@ -333,7 +191,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, mulhsu(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.mulhsu(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "mulhu",
@@ -344,7 +202,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, mulhu(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.mulhu(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "div",
@@ -355,7 +213,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, idiv(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.idiv(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "divu",
@@ -366,7 +224,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, idivu(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.idivu(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "rem",
@@ -377,7 +235,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, irem(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.irem(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "remu",
@@ -388,7 +246,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, iremu(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.iremu(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "addi",
@@ -399,7 +257,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, rd(f.xs1) + f.imm) end,
+  exec  = function(f) env.wr(f.xd, env.rd(f.xs1) + f.imm) end,
 }
 insn{
   name  = "slti",
@@ -410,7 +268,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, signed(rd(f.xs1)) < signed(f.imm) and 1 or 0) end,
+  exec  = function(f) env.wr(f.xd, env.signed(env.rd(f.xs1)) < env.signed(f.imm) and 1 or 0) end,
 }
 insn{
   name  = "sltiu",
@@ -421,7 +279,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, rd(f.xs1) < f.imm and 1 or 0) end,
+  exec  = function(f) env.wr(f.xd, env.rd(f.xs1) < f.imm and 1 or 0) end,
 }
 insn{
   name  = "xori",
@@ -432,7 +290,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BXOR(rd(f.xs1), f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.BXOR(env.rd(f.xs1), f.imm)) end,
 }
 insn{
   name  = "ori",
@@ -443,7 +301,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BOR(rd(f.xs1), f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.BOR(env.rd(f.xs1), f.imm)) end,
 }
 insn{
   name  = "andi",
@@ -454,7 +312,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BAND(rd(f.xs1), f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.BAND(env.rd(f.xs1), f.imm)) end,
 }
 insn{
   name  = "slli",
@@ -465,7 +323,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, LSHIFT(rd(f.xs1), f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.LSHIFT(env.rd(f.xs1), f.imm)) end,
 }
 insn{
   name  = "srli",
@@ -476,7 +334,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, RSHIFT(rd(f.xs1), f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.RSHIFT(env.rd(f.xs1), f.imm)) end,
 }
 insn{
   name  = "srai",
@@ -487,7 +345,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sra(rd(f.xs1), f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.sra(env.rd(f.xs1), f.imm)) end,
 }
 insn{
   name  = "lui",
@@ -497,7 +355,7 @@ insn{
     imm  = {31,12},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, LSHIFT(f.imm, 12)) end,
+  exec  = function(f) env.wr(f.xd, env.LSHIFT(f.imm, 12)) end,
 }
 insn{
   name  = "auipc",
@@ -507,7 +365,7 @@ insn{
     imm  = {31,12},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, pc + LSHIFT(f.imm, 12)) end,
+  exec  = function(f) env.wr(f.xd, env.getpc() + env.LSHIFT(f.imm, 12)) end,
 }
 insn{
   name  = "lb",
@@ -518,7 +376,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext(Mem:read(1, rd(f.xs1) + f.imm), 8)) end,
+  exec  = function(f) env.wr(f.xd, env.sext(env.mem_read(1, env.rd(f.xs1) + f.imm), 8)) end,
 }
 insn{
   name  = "lh",
@@ -529,7 +387,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext(Mem:read(2, rd(f.xs1) + f.imm), 16)) end,
+  exec  = function(f) env.wr(f.xd, env.sext(env.mem_read(2, env.rd(f.xs1) + f.imm), 16)) end,
 }
 insn{
   name  = "lw",
@@ -540,7 +398,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, Mem:read(4, rd(f.xs1) + f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.mem_read(4, env.rd(f.xs1) + f.imm)) end,
 }
 insn{
   name  = "lbu",
@@ -551,7 +409,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, Mem:read(1, rd(f.xs1) + f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.mem_read(1, env.rd(f.xs1) + f.imm)) end,
 }
 insn{
   name  = "lhu",
@@ -562,7 +420,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, Mem:read(2, rd(f.xs1) + f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.mem_read(2, env.rd(f.xs1) + f.imm)) end,
 }
 insn{
   name  = "sb",
@@ -573,7 +431,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) Mem:write(1, rd(f.xs1) + f.imm, rd(f.xs2)) end,
+  exec  = function(f) env.mem_write(1, env.rd(f.xs1) + f.imm, env.rd(f.xs2)) end,
 }
 insn{
   name  = "sh",
@@ -584,7 +442,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) Mem:write(2, rd(f.xs1) + f.imm, rd(f.xs2)) end,
+  exec  = function(f) env.mem_write(2, env.rd(f.xs1) + f.imm, env.rd(f.xs2)) end,
 }
 insn{
   name  = "sw",
@@ -595,14 +453,14 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) Mem:write(4, rd(f.xs1) + f.imm, rd(f.xs2)) end,
+  exec  = function(f) env.mem_write(4, env.rd(f.xs1) + f.imm, env.rd(f.xs2)) end,
 }
 insn{
   name  = "lr.w",
   asm   = "lr.w %xd, (%xs1)",
   match = 0x1000202F, mask = 0xF800707F,
   vars  = { xd = {11,7}, xs1 = {19,15} },
-  exec  = function(f) lr(f) end,
+  exec  = function(f) env.lr(f) end,
 }
 insn{
   name  = "sc.w",
@@ -613,7 +471,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) sc(f) end,
+  exec  = function(f) env.sc(f) end,
 }
 insn{
   name  = "amoswap.w",
@@ -624,7 +482,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, "swap") end,
+  exec  = function(f) env.amo(f, "swap") end,
 }
 insn{
   name  = "amoadd.w",
@@ -635,7 +493,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, "add") end,
+  exec  = function(f) env.amo(f, "add") end,
 }
 insn{
   name  = "amoxor.w",
@@ -646,7 +504,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, "xor") end,
+  exec  = function(f) env.amo(f, "xor") end,
 }
 insn{
   name  = "amoand.w",
@@ -657,7 +515,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, "and") end,
+  exec  = function(f) env.amo(f, "and") end,
 }
 insn{
   name  = "amoor.w",
@@ -668,7 +526,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, "or") end,
+  exec  = function(f) env.amo(f, "or") end,
 }
 insn{
   name  = "amomin.w",
@@ -679,7 +537,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, "min") end,
+  exec  = function(f) env.amo(f, "min") end,
 }
 insn{
   name  = "amomax.w",
@@ -690,7 +548,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, "max") end,
+  exec  = function(f) env.amo(f, "max") end,
 }
 insn{
   name  = "amominu.w",
@@ -701,7 +559,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, "minu") end,
+  exec  = function(f) env.amo(f, "minu") end,
 }
 insn{
   name  = "amomaxu.w",
@@ -712,7 +570,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, "maxu") end,
+  exec  = function(f) env.amo(f, "maxu") end,
 }
 insn{
   name  = "beq",
@@ -723,7 +581,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) br(f, rd(f.xs1) == rd(f.xs2)) end,
+  exec  = function(f) env.br(f, env.rd(f.xs1) == env.rd(f.xs2)) end,
 }
 insn{
   name  = "bne",
@@ -734,7 +592,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) br(f, rd(f.xs1) ~= rd(f.xs2)) end,
+  exec  = function(f) env.br(f, env.rd(f.xs1) ~= env.rd(f.xs2)) end,
 }
 insn{
   name  = "blt",
@@ -745,7 +603,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) br(f, signed(rd(f.xs1)) < signed(rd(f.xs2))) end,
+  exec  = function(f) env.br(f, env.signed(env.rd(f.xs1)) < env.signed(env.rd(f.xs2))) end,
 }
 insn{
   name  = "bge",
@@ -756,7 +614,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) br(f, signed(rd(f.xs1)) >= signed(rd(f.xs2))) end,
+  exec  = function(f) env.br(f, env.signed(env.rd(f.xs1)) >= env.signed(env.rd(f.xs2))) end,
 }
 insn{
   name  = "bltu",
@@ -767,7 +625,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) br(f, rd(f.xs1) < rd(f.xs2)) end,
+  exec  = function(f) env.br(f, env.rd(f.xs1) < env.rd(f.xs2)) end,
 }
 insn{
   name  = "bgeu",
@@ -778,7 +636,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) br(f, rd(f.xs1) >= rd(f.xs2)) end,
+  exec  = function(f) env.br(f, env.rd(f.xs1) >= env.rd(f.xs2)) end,
 }
 insn{
   name  = "jal",
@@ -788,7 +646,7 @@ insn{
     imm  = {{31,31},{19,12},{20,20},{30,21}, signed=true, shift=1},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, pc + 4); set_pc(pc + f.imm) end,
+  exec  = function(f) env.wr(f.xd, env.getpc() + 4); env.setpc(env.getpc() + f.imm) end,
 }
 insn{
   name  = "jalr",
@@ -800,9 +658,9 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local t = BAND(rd(f.xs1) + f.imm, BNOT(1))
-    wr(f.xd, pc + 4)
-    set_pc(t)
+    local t = env.BAND(env.rd(f.xs1) + f.imm, env.BNOT(1))
+    env.wr(f.xd, env.getpc() + 4)
+    env.setpc(t)
   end,
 }
 insn{
@@ -817,28 +675,28 @@ insn{
   asm   = "ecall",
   match = 0x00000073, mask = 0xFFFFFFFF,
   vars  = {},
-  exec  = function(f) raise(11) end,
+  exec  = function(f) env.raise(11) end,
 }
 insn{
   name  = "ebreak",
   asm   = "ebreak",
   match = 0x00100073, mask = 0xFFFFFFFF,
   vars  = {},
-  exec  = function(f) raise(3) end,
+  exec  = function(f) env.raise(3) end,
 }
 insn{
   name  = "mret",
   asm   = "mret",
   match = 0x30200073, mask = 0xFFFFFFFF, jumps = true,
   vars  = {},
-  exec  = function(f) mret() end,
+  exec  = function(f) env.mret() end,
 }
 insn{
   name  = "wfi",
   asm   = "wfi",
   match = 0x10500073, mask = 0xFFFFFFFF,
   vars  = {},
-  exec  = function(f) wfi() end,
+  exec  = function(f) env.wfi() end,
 }
 insn{
   name  = "csrrw",
@@ -850,9 +708,9 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local old = Csr:read(f.csr)
-    Csr:write(f.csr, rd(f.xs1))
-    wr(f.xd, old)
+    local old = env.csr_read(f.csr)
+    env.csr_write(f.csr, env.rd(f.xs1))
+    env.wr(f.xd, old)
   end,
 }
 insn{
@@ -865,9 +723,9 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local old = Csr:read(f.csr)
-    if f.xs1 ~= 0 then Csr:write(f.csr, BOR(old, rd(f.xs1))) end
-    wr(f.xd, old)
+    local old = env.csr_read(f.csr)
+    if f.xs1 ~= 0 then env.csr_write(f.csr, env.BOR(old, env.rd(f.xs1))) end
+    env.wr(f.xd, old)
   end,
 }
 insn{
@@ -880,9 +738,9 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local old = Csr:read(f.csr)
-    if f.xs1 ~= 0 then Csr:write(f.csr, BAND(old, BNOT(rd(f.xs1)))) end
-    wr(f.xd, old)
+    local old = env.csr_read(f.csr)
+    if f.xs1 ~= 0 then env.csr_write(f.csr, env.BAND(old, env.BNOT(env.rd(f.xs1)))) end
+    env.wr(f.xd, old)
   end,
 }
 insn{
@@ -895,9 +753,9 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local old = Csr:read(f.csr)
-    Csr:write(f.csr, f.uimm)
-    wr(f.xd, old)
+    local old = env.csr_read(f.csr)
+    env.csr_write(f.csr, f.uimm)
+    env.wr(f.xd, old)
   end,
 }
 insn{
@@ -910,9 +768,9 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local old = Csr:read(f.csr)
-    if f.uimm ~= 0 then Csr:write(f.csr, BOR(old, f.uimm)) end
-    wr(f.xd, old)
+    local old = env.csr_read(f.csr)
+    if f.uimm ~= 0 then env.csr_write(f.csr, env.BOR(old, f.uimm)) end
+    env.wr(f.xd, old)
   end,
 }
 insn{
@@ -925,9 +783,9 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local old = Csr:read(f.csr)
-    if f.uimm ~= 0 then Csr:write(f.csr, BAND(old, BNOT(f.uimm))) end
-    wr(f.xd, old)
+    local old = env.csr_read(f.csr)
+    if f.uimm ~= 0 then env.csr_write(f.csr, env.BAND(old, env.BNOT(f.uimm))) end
+    env.wr(f.xd, old)
   end,
 }
 insn{
@@ -935,7 +793,7 @@ insn{
   asm   = "c.addi4spn %xdp, %imm",
   match = 0x00000000, mask = 0x0000E003, len = 16,
   vars  = { xdp = {4,2, add=8}, imm = {{10,7},{12,11},{5,5},{6,6}} },
-  exec  = function(f) wr(f.xdp, rd(2) + LSHIFT(f.imm, 2)) end,
+  exec  = function(f) env.wr(f.xdp, env.rd(2) + env.LSHIFT(f.imm, 2)) end,
 }
 insn{
   name  = "c.lw",
@@ -943,7 +801,7 @@ insn{
   match = 0x00004000, mask = 0x0000E003, len = 16,
   vars  = { xdp = {4,2, add=8}, xs1p = {9,7, add=8},
     imm = {{5,5},{12,10},{6,6}} },
-  exec  = function(f) wr(f.xdp, Mem:read(4, rd(f.xs1p) + LSHIFT(f.imm, 2))) end,
+  exec  = function(f) env.wr(f.xdp, env.mem_read(4, env.rd(f.xs1p) + env.LSHIFT(f.imm, 2))) end,
 }
 insn{
   name  = "c.sw",
@@ -951,28 +809,28 @@ insn{
   match = 0x0000C000, mask = 0x0000E003, len = 16,
   vars  = { xs2p = {4,2, add=8}, xs1p = {9,7, add=8},
     imm = {{5,5},{12,10},{6,6}} },
-  exec  = function(f) Mem:write(4, rd(f.xs1p) + LSHIFT(f.imm, 2), rd(f.xs2p)) end,
+  exec  = function(f) env.mem_write(4, env.rd(f.xs1p) + env.LSHIFT(f.imm, 2), env.rd(f.xs2p)) end,
 }
 insn{
   name  = "c.addi",
   asm   = "c.addi %xd, %imm",
   match = 0x00000001, mask = 0x0000E003, len = 16,
   vars  = { xd = {11,7}, imm = {{12,12},{6,2}, signed=true} },
-  exec  = function(f) wr(f.xd, rd(f.xd) + f.imm) end,
+  exec  = function(f) env.wr(f.xd, env.rd(f.xd) + f.imm) end,
 }
 insn{
   name  = "c.jal",
   asm   = "c.jal %imm",
   match = 0x00002001, mask = 0x0000E003, len = 16, jumps = true,
   vars  = { imm = {{12,12},{8,8},{10,9},{6,6},{7,7},{2,2},{11,11},{5,3}, signed=true, shift=1} },
-  exec  = function(f) wr(1, pc + 2); set_pc(pc + f.imm) end,
+  exec  = function(f) env.wr(1, env.getpc() + 2); env.setpc(env.getpc() + f.imm) end,
 }
 insn{
   name  = "c.li",
   asm   = "c.li %xd, %imm",
   match = 0x00004001, mask = 0x0000E003, len = 16,
   vars  = { xd = {11,7}, imm = {{12,12},{6,2}, signed=true} },
-  exec  = function(f) wr(f.xd, f.imm) end,
+  exec  = function(f) env.wr(f.xd, f.imm) end,
 }
 insn{
   name  = "c.addi16sp",
@@ -981,11 +839,11 @@ insn{
   vars  = { b12={12,12}, b6={6,6}, b5={5,5}, b4={4,4}, b3={3,3}, b2={2,2},
     imm = {{12,12},{4,4},{3,3},{5,5},{2,2},{6,6}, signed=true, shift=4} },
   exec  = function(f)
-    local n = BOR(BOR(BOR(BOR(BOR(LSHIFT(f.b12,5), LSHIFT(f.b4,4)),
-              LSHIFT(f.b3,3)), LSHIFT(f.b5,2)), LSHIFT(f.b2,1)), f.b6)
-    local imm = LSHIFT(n, 4)
-    if BAND(imm, 0x200) ~= 0 then imm = BOR(imm, 0xFFFFFC00) end
-    wr(2, rd(2) + imm)
+    local n = env.BOR(env.BOR(env.BOR(env.BOR(env.BOR(env.LSHIFT(f.b12,5), env.LSHIFT(f.b4,4)),
+              env.LSHIFT(f.b3,3)), env.LSHIFT(f.b5,2)), env.LSHIFT(f.b2,1)), f.b6)
+    local imm = env.LSHIFT(n, 4)
+    if env.BAND(imm, 0x200) ~= 0 then imm = env.BOR(imm, 0xFFFFFC00) end
+    env.wr(2, env.rd(2) + imm)
   end,
 }
 insn{
@@ -993,63 +851,63 @@ insn{
   asm   = "c.lui %xd, %imm",
   match = 0x00006001, mask = 0x0000E003, len = 16,
   vars  = { xd = {11,7}, imm = {{12,12},{6,2}, signed=true} },
-  exec  = function(f) wr(f.xd, LSHIFT(f.imm, 12)) end,
+  exec  = function(f) env.wr(f.xd, env.LSHIFT(f.imm, 12)) end,
 }
 insn{
   name  = "c.srli",
   asm   = "c.srli %xdp, %imm",
   match = 0x00008001, mask = 0x0000FC03, len = 16,
   vars  = { xdp = {9,7, add=8}, imm = {{12,12},{6,2}} },
-  exec  = function(f) wr(f.xdp, RSHIFT(rd(f.xdp), f.imm)) end,
+  exec  = function(f) env.wr(f.xdp, env.RSHIFT(env.rd(f.xdp), f.imm)) end,
 }
 insn{
   name  = "c.srai",
   asm   = "c.srai %xdp, %imm",
   match = 0x00008401, mask = 0x0000FC03, len = 16,
   vars  = { xdp = {9,7, add=8}, imm = {{12,12},{6,2}} },
-  exec  = function(f) wr(f.xdp, sra(rd(f.xdp), f.imm)) end,
+  exec  = function(f) env.wr(f.xdp, env.sra(env.rd(f.xdp), f.imm)) end,
 }
 insn{
   name  = "c.sub",
   asm   = "c.sub %xdp, %xs2p",
   match = 0x00008C01, mask = 0x0000FC63, len = 16,
   vars  = { xdp = {9,7, add=8}, xs2p = {4,2, add=8} },
-  exec  = function(f) wr(f.xdp, rd(f.xdp) - rd(f.xs2p)) end,
+  exec  = function(f) env.wr(f.xdp, env.rd(f.xdp) - env.rd(f.xs2p)) end,
 }
 insn{
   name  = "c.xor",
   asm   = "c.xor %xdp, %xs2p",
   match = 0x00008C21, mask = 0x0000FC63, len = 16,
   vars  = { xdp = {9,7, add=8}, xs2p = {4,2, add=8} },
-  exec  = function(f) wr(f.xdp, BXOR(rd(f.xdp), rd(f.xs2p))) end,
+  exec  = function(f) env.wr(f.xdp, env.BXOR(env.rd(f.xdp), env.rd(f.xs2p))) end,
 }
 insn{
   name  = "c.or",
   asm   = "c.or %xdp, %xs2p",
   match = 0x00008C41, mask = 0x0000FC63, len = 16,
   vars  = { xdp = {9,7, add=8}, xs2p = {4,2, add=8} },
-  exec  = function(f) wr(f.xdp, BOR(rd(f.xdp), rd(f.xs2p))) end,
+  exec  = function(f) env.wr(f.xdp, env.BOR(env.rd(f.xdp), env.rd(f.xs2p))) end,
 }
 insn{
   name  = "c.and",
   asm   = "c.and %xdp, %xs2p",
   match = 0x00008C61, mask = 0x0000FC63, len = 16,
   vars  = { xdp = {9,7, add=8}, xs2p = {4,2, add=8} },
-  exec  = function(f) wr(f.xdp, BAND(rd(f.xdp), rd(f.xs2p))) end,
+  exec  = function(f) env.wr(f.xdp, env.BAND(env.rd(f.xdp), env.rd(f.xs2p))) end,
 }
 insn{
   name  = "c.andi",
   asm   = "c.andi %xdp, %imm",
   match = 0x00008801, mask = 0x0000EC03, len = 16,
   vars  = { xdp = {9,7, add=8}, imm = {{12,12},{6,2}, signed=true} },
-  exec  = function(f) wr(f.xdp, BAND(rd(f.xdp), f.imm)) end,
+  exec  = function(f) env.wr(f.xdp, env.BAND(env.rd(f.xdp), f.imm)) end,
 }
 insn{
   name  = "c.j",
   asm   = "c.j %imm",
   match = 0x0000A001, mask = 0x0000E003, len = 16, jumps = true,
   vars  = { imm = {{12,12},{8,8},{10,9},{6,6},{7,7},{2,2},{11,11},{5,3}, signed=true, shift=1} },
-  exec  = function(f) set_pc(pc + f.imm) end,
+  exec  = function(f) env.setpc(env.getpc() + f.imm) end,
 }
 insn{
   name  = "c.beqz",
@@ -1058,7 +916,7 @@ insn{
   vars  = { xs1p = {9,7, add=8},
     imm = {{12,12},{6,5},{2,2},{11,10},{4,3}, signed=true, shift=1} },
   exec  = function(f)
-    if rd(f.xs1p) == 0 then set_pc(pc + f.imm) else set_pc(pc + 2) end
+    if env.rd(f.xs1p) == 0 then env.setpc(env.getpc() + f.imm) else env.setpc(env.getpc() + 2) end
   end,
 }
 insn{
@@ -1068,7 +926,7 @@ insn{
   vars  = { xs1p = {9,7, add=8},
     imm = {{12,12},{6,5},{2,2},{11,10},{4,3}, signed=true, shift=1} },
   exec  = function(f)
-    if rd(f.xs1p) ~= 0 then set_pc(pc + f.imm) else set_pc(pc + 2) end
+    if env.rd(f.xs1p) ~= 0 then env.setpc(env.getpc() + f.imm) else env.setpc(env.getpc() + 2) end
   end,
 }
 insn{
@@ -1076,21 +934,21 @@ insn{
   asm   = "c.slli %xd, %imm",
   match = 0x00000002, mask = 0x0000E003, len = 16,
   vars  = { xd = {11,7}, imm = {{12,12},{6,2}} },
-  exec  = function(f) wr(f.xd, LSHIFT(rd(f.xd), f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.LSHIFT(env.rd(f.xd), f.imm)) end,
 }
 insn{
   name  = "c.lwsp",
   asm   = "c.lwsp %xd, %imm(sp)",
   match = 0x00004002, mask = 0x0000E003, len = 16,
   vars  = { xd = {11,7}, imm = {{3,2},{12,12},{6,4}} },
-  exec  = function(f) wr(f.xd, Mem:read(4, rd(2) + LSHIFT(f.imm, 2))) end,
+  exec  = function(f) env.wr(f.xd, env.mem_read(4, env.rd(2) + env.LSHIFT(f.imm, 2))) end,
 }
 insn{
   name  = "c.jr",
   asm   = "c.jr %xs1",
   match = 0x00008002, mask = 0x0000F07F, len = 16, jumps = true,
   vars  = { xs1 = {11,7} },
-  exec  = function(f) set_pc(BAND(rd(f.xs1), BNOT(1))) end,
+  exec  = function(f) env.setpc(env.BAND(env.rd(f.xs1), env.BNOT(1))) end,
 }
 insn{
   name  = "c.jalr",
@@ -1098,9 +956,9 @@ insn{
   match = 0x00009002, mask = 0x0000F07F, len = 16, jumps = true,
   vars  = { xs1 = {11,7} },
   exec  = function(f)
-    local t = BAND(rd(f.xs1), BNOT(1))
-    wr(1, pc + 2)
-    set_pc(t)
+    local t = env.BAND(env.rd(f.xs1), env.BNOT(1))
+    env.wr(1, env.getpc() + 2)
+    env.setpc(t)
   end,
 }
 insn{
@@ -1108,150 +966,19 @@ insn{
   asm   = "c.mv %xd, %xs2",
   match = 0x00008002, mask = 0x0000F003, len = 16,
   vars  = { xd = {11,7}, xs2 = {6,2} },
-  exec  = function(f) wr(f.xd, rd(f.xs2)) end,
+  exec  = function(f) env.wr(f.xd, env.rd(f.xs2)) end,
 }
 insn{
   name  = "c.add",
   asm   = "c.add %xd, %xs2",
   match = 0x00009002, mask = 0x0000F003, len = 16,
   vars  = { xd = {11,7}, xs2 = {6,2} },
-  exec  = function(f) wr(f.xd, rd(f.xd) + rd(f.xs2)) end,
+  exec  = function(f) env.wr(f.xd, env.rd(f.xd) + env.rd(f.xs2)) end,
 }
 insn{
   name  = "c.swsp",
   asm   = "c.swsp %xs2, %imm(sp)",
   match = 0x0000C002, mask = 0x0000E003, len = 16,
   vars  = { xs2 = {6,2}, imm = {{8,7},{12,9}} },
-  exec  = function(f) Mem:write(4, rd(2) + LSHIFT(f.imm, 2), rd(f.xs2)) end,
+  exec  = function(f) env.mem_write(4, env.rd(2) + env.LSHIFT(f.imm, 2), env.rd(f.xs2)) end,
 }
-
--- ---------------------------------------------------------------------------
--- Decoder / step engine (self-contained)
--- ---------------------------------------------------------------------------
-local by16, by32 = {}, {}
-for i = 1, #insns do
-  local t = insns[i]
-  local len, match = t.len or 32, t.match
-  if len == 16 then
-    local key = band(match, 3) * 8 + band(rshift(match, 13), 7)
-    by16[key] = by16[key] or {}
-    by16[key][#by16[key] + 1] = t
-  else
-    local key = band(match, 0x7F)
-    by32[key] = by32[key] or {}
-    by32[key][#by32[key] + 1] = t
-  end
-end
-
-local fields_cache = {}
-local function compile(vars)
-  local out = {}
-  if not vars then return out end
-  for name, spec in pairs(vars) do
-    local segs, extra
-    if type(spec[1]) == "table" then segs, extra = spec, spec
-    else segs, extra = { spec }, spec end
-    local list, total = {}, 0
-    for i = 1, #segs do
-      list[i] = segs[i]
-      total = total + (segs[i][1] - segs[i][2] + 1)
-    end
-    out[#out + 1] = { name = name, segs = list, width = total,
-      signed = extra.signed == true, shift = extra.shift, add = extra.add }
-  end
-  return out
-end
--- Compile each insn's vars once into a private field table.
-for i = 1, #insns do
-  local t = insns[i]
-  t._fields = compile(t.vars)
-  t._f = {}
-end
-
-local function decode(ins, word)
-  local f = ins._f
-  local w = word % 0x100000000
-  local defs = ins._fields
-  for i = 1, #defs do
-    local d = defs[i]
-    local segs = d.segs
-    local v, n = 0, #segs
-    if n == 1 then
-      local s = segs[1]
-      v = band(rshift(w, s[2]), lshift(1, s[1] - s[2] + 1) - 1)
-    else
-      for j = 1, n do
-        local s = segs[j]
-        local width = s[1] - s[2] + 1
-        v = bor(lshift(v, width), band(rshift(w, s[2]), lshift(1, width) - 1))
-      end
-    end
-    if d.signed then v = sext(v, d.width) end
-    if d.shift then v = lshift(v, d.shift) end
-    if d.add then v = v + d.add end
-    f[d.name] = v
-  end
-  return f
-end
-
-function step()
-  local word, len = Mem:fetch(pc)
-  local list, w
-  if len == 2 then
-    w = band(word, 0xFFFF)
-    list = by16[band(w, 3) * 8 + band(rshift(w, 13), 7)]
-  else
-    w = word
-    list = by32[band(word, 0x7F)]
-  end
-  if list then
-    for i = 1, #list do
-      local ins = list[i]
-      if band(w, ins.mask) == ins.match then
-        ins.exec(decode(ins, w))
-        if not ins.jumps then set_pc(band(pc + len, MASK)) end
-        return
-      end
-    end
-  end
-  raise(2)
-end
-
-function isa_count() return #insns end
-function isa_has(name)
-  for i = 1, #insns do if insns[i].name == name then return true end end
-  return false
-end
-
-function disasm(word, lent)
-  local is16 = lent == 2 or lent == 16
-  if not lent then is16 = band(word, 3) ~= 3 end
-  local list, w
-  if is16 then
-    w = band(word, 0xFFFF)
-    list = by16[band(w, 3) * 8 + band(rshift(w, 13), 7)]
-  else
-    w = word
-    list = by32[band(word, 0x7F)]
-  end
-  if not list then return nil end
-  for i = 1, #list do
-    local ins = list[i]
-    if band(w, ins.mask) == ins.match then
-      local f = decode(ins, w)
-      local defs = {}
-      for j = 1, #ins._fields do local d = ins._fields[j]; defs[d.name] = d end
-      local text = string.gsub(ins.asm, "%%(%a%w*)", function(spec)
-        local fpreg = spec:sub(1, 1) == "f"
-        local name = fpreg and spec:sub(2) or spec
-        local v = f[name]
-        if v == nil then return "?" end
-        if name:sub(1, 1) == "x" then return (fpreg and "f" or "x") .. tostring(v) end
-        if defs[name] and defs[name].signed then return tostring(signed(v)) end
-        return tostring(v)
-      end)
-      return text
-    end
-  end
-  return nil
-end

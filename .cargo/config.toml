@@ -1,3 +1,5 @@
+# Copyright (C) weas.top team. All rights reserved.
+
 [source.crates-io]
 replace-with = "rsproxy-sparse"
 

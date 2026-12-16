@@ -1,3 +1,5 @@
+// Copyright (C) weas.top team. All rights reserved.
+
 //! Persistent Lua host for script-defined behaviour.
 //!
 //! Chip/board scripts may carry a `behavior` table whose functions implement

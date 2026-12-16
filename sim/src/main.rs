@@ -1,3 +1,5 @@
+// Copyright (C) weas.top team. All rights reserved.
+
 //! Command-line simulator host.
 //!
 //! Examples

@@ -1,3 +1,5 @@
+// Copyright (C) weas.top team. All rights reserved.
+
 //! L2 深度测试：边界值、异常路径、trap→mret 往返，以及随机差分。
 //!
 //! 与 l1.rs 的"逐条点名"互补：这里用随机+边界覆盖大量编码组合，期望值由

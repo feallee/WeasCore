@@ -1,3 +1,5 @@
+-- Copyright (C) weas.top team. All rights reserved.
+
 -- Virtual chip for the riscv-angel RV64 Linux target.
 -- The board script names this chip; the chip script selects the Lua core and
 -- owns the physical memory map, so vmlinux uses the same assembly equation as

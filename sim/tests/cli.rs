@@ -1,3 +1,5 @@
+// Copyright (C) weas.top team. All rights reserved.
+
 //! CLI 集成测试：ELF/BIN 装载、tohost 判分、寄存器 dump、步数上限。
 //! 期望值均按指令语义独立计算，不依赖任何外部测试框架。
 

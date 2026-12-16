@@ -1,3 +1,5 @@
+-- Copyright (C) weas.top team. All rights reserved.
+
 -- CH32V307VCT6 chip definition.
 -- Edit this script to adapt the simulator to another MCU: the Rust kernel is
 -- unchanged. Addresses, sizes, IRQs, pins and peripheral behaviour all live

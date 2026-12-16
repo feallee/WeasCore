@@ -1,3 +1,5 @@
+// Copyright (C) weas.top team. All rights reserved.
+
 //! Script-driven chip-level models for the RISC-V simulator.
 //!
 //! `chips/*.lua` describes memory regions, peripheral instances, IRQ numbers

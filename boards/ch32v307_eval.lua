@@ -1,3 +1,5 @@
+-- Copyright (C) weas.top team. All rights reserved.
+
 -- Example board for a CH32V307 eval board, and the simulator's single entry
 -- point: it names its chip, declares the firmware image, components + named
 -- connections, and implements component behaviour in Lua. Edit this one file

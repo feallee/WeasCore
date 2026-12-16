@@ -1,3 +1,5 @@
+// Copyright (C) weas.top team. All rights reserved.
+
 //! Board-level assembly: components + named nets + logic-level propagation.
 //!
 //! The netlist itself is a Lua script (`boards/*.lua`). This module only

@@ -1,3 +1,5 @@
+-- Copyright (C) weas.top team. All rights reserved.
+
 -- Board with no generic components; its chip carries the behaviour script.
 return {
   name = "Scripted Board",

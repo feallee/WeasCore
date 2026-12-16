@@ -1,3 +1,5 @@
+// Copyright (C) weas.top team. All rights reserved.
+
 //! RV64 基础设施验证：64 位宿主状态、RV64 内核与 ELF64 加载。
 
 use weas_sim::elf::{elf_class, Elf64};

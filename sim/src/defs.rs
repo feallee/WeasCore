@@ -1,3 +1,5 @@
+// Copyright (C) weas.top team. All rights reserved.
+
 //! Script-driven hardware definitions (the "assembly equations" in
 //! `docs/REQUIREMENTS.md` §2.1/§2.2).
 //!

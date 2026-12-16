@@ -1,3 +1,5 @@
+// Copyright (C) weas.top team. All rights reserved.
+
 //! Instruction encoders + a tiny program builder for verification tests.
 //!
 //! All 32-bit encoders follow the ratified RISC-V layouts. The compressed (RVC)

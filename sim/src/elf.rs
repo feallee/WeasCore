@@ -1,3 +1,5 @@
+// Copyright (C) weas.top team. All rights reserved.
+
 //! Minimal ELF32 (little-endian, RISC-V) loader — no external deps.
 //!
 //! Parses PT_LOAD segments into machine memory and the symbol table so callers

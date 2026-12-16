@@ -1,3 +1,5 @@
+# Copyright (C) weas.top team. All rights reserved.
+
 """Locate instructions touching a CSR in docs/vmlinux and disassemble around them.
 
 Usage: python scripts/findcsr.py docs/vmlinux 0x51f [0x51e ...]

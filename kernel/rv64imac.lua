@@ -1,24 +1,32 @@
+-- Copyright (C) weas.top team. All rights reserved.
+
 -- ============================================================================
 -- rv64imac kernel — RV64IMAC + F/D + Zicsr + system, self-contained
 --
--- This file declares its profile, its instruction table and step().  There is
--- no shared module: every helper used by exec is defined here.  The host
--- provides X / FR / Mem / Csr objects plus raise / set_pc / mret / wfi.
+-- This file is purely the ISA declaration + instruction table.  Everything
+-- else (the arithmetic/bit/FP helpers, the `insn` validator, and the whole
+-- decode/step/disasm engine) lives in the shared module `kernel/common.lua`
+-- (loaded with `require("common")`; see `sim/src/helpers.rs`).  `isa{...}`
+-- declares this ISA's parameters and installs the `env` helpers; the host then
+-- calls `common.install()` to build the engine from the table below.
 --
 -- 64-bit values travel as Lua doubles when exactly representable and as FFI
--- int64 cdata otherwise; all arithmetic goes through the B helpers below so
--- no 64-bit value is ever silently rounded.
+-- int64 cdata otherwise; all arithmetic goes through the injected env helpers
+-- so no 64-bit value is ever silently rounded.
 --
--- Host API used here:
---   X:read(i)  -> lo, hi       X:write(i, lo[, hi])
---   FR:read(i) / FR:write(i, v)
---   Mem:read(w,a) / write(w,a,v) / write64(a,lo,hi) / words64(a) / fetch(pc)
---   Csr:read(n) / write(n,lo[,hi]) / words64(n)
---   raise(cause) / set_pc(target) / mret() / wfi()
---   profile(t)    called once below
+-- Host access: instruction exec reaches everything through `env` only —
+--   registers  env.rd / env.wr / env.frd / env.fwr
+--   PC         env.getpc / env.setpc
+--   memory     env.mem_read / env.mem_write / env.mem_write64 / env.mem_words64
+--   CSR        env.csr_read / env.csr_write
+--   actions    env.raise / env.mret / env.wfi; flag env.legacy
+--   helpers    env.BAND / env.pack / env.BADD / env.mul / env.sext /
+--              env.bit_band / ...
+-- The raw host objects (X / FR / Mem / Csr / pc / set_pc / ...) are private to
+-- `common.lua`; instruction scripts never reference them directly.
 -- ============================================================================
 
-profile{
+require("common").isa{
   name       = "rv64imac",
   xlen       = 64,
   nreg       = 32,
@@ -30,433 +38,10 @@ profile{
   reset_pc   = 0x00000000,
 }
 
-local legacy = _G.legacy == true
-
--- ---------------------------------------------------------------------------
--- 64-bit arithmetic helpers (inlined; FFI-backed for exactness)
--- ---------------------------------------------------------------------------
-local ffi = require("ffi")
-local bit_band, bit_bor, bit_bxor, bit_bnot = bit.band, bit.bor, bit.bxor, bit.bnot
-local bit_lshift, bit_rshift = bit.lshift, bit.rshift
-local i64 = ffi.new
-local I64_2P32 = i64("int64_t", 0x100000000)
-local B = { xlen = 64, mask = -1, sign = 0x8000000000000000 }
-local M32 = 0xFFFFFFFF
-
-local function u32(x) return x % 0x100000000 end
-local function words(x)
-  if type(x) == "number" then
-    return x % 0x100000000, math.floor(x / 0x100000000) % 0x100000000
-  end
-  return tonumber(bit_band(x, 0xFFFFFFFF)),
-         tonumber(bit_band(bit_rshift(x, 32), 0xFFFFFFFF))
-end
-local function pack(lo, hi)
-  lo, hi = u32(lo), u32(hi)
-  local sh = hi >= 0x80000000 and hi - 0x100000000 or hi
-  if sh >= -2097152 and sh <= 2097151 then return sh * 0x100000000 + lo end
-  if sh == 2097152 and lo == 0 then return 9007199254740992 end
-  return i64("int64_t", sh) * I64_2P32 + i64("int64_t", lo)
-end
-local function low32(v) return words(v) end
-local function lohi(v) return words(v) end
-local function tonum(v) return type(v) == "number" and v or tonumber(v) end
-
-local DU = ffi.new([[union { double d; struct { uint32_t lo, hi; } w; }]])
-local FU = ffi.new([[union { float f; uint32_t u; }]])
-local function d2bits(x) DU.d = x; return DU.w.lo, DU.w.hi end
-local function bits2d(lo, hi) DU.w.lo = lo; DU.w.hi = hi; return DU.d end
-local function f2bits(x) FU.f = x; return FU.u end
-local function bits2f(w) FU.u = w; return FU.f end
-local function f32(x) FU.f = x; return FU.f end
-
-local function mul32(a, b)
-  local a0, a1 = a % 0x10000, math.floor(a / 0x10000)
-  local b0, b1 = b % 0x10000, math.floor(b / 0x10000)
-  local p00, p01, p10, p11 = a0 * b0, a0 * b1, a1 * b0, a1 * b1
-  local mid = math.floor(p00 / 0x10000) + (p01 % 0x10000) + (p10 % 0x10000)
-  return u32((p00 % 0x10000) + (mid % 0x10000) * 0x10000),
-         u32(p11 + math.floor(p01 / 0x10000) + math.floor(p10 / 0x10000)
-           + math.floor(mid / 0x10000))
-end
-local function band(a, b)
-  local al, ah = words(a); local bl, bh = words(b)
-  return pack(u32(bit_band(al, bl)), u32(bit_band(ah, bh)))
-end
-local function bor(a, b)
-  local al, ah = words(a); local bl, bh = words(b)
-  return pack(u32(bit_bor(al, bl)), u32(bit_bor(ah, bh)))
-end
-local function bxor(a, b)
-  local al, ah = words(a); local bl, bh = words(b)
-  return pack(u32(bit_bxor(al, bl)), u32(bit_bxor(ah, bh)))
-end
-local function bnot(a)
-  local lo, hi = words(a)
-  return pack(u32(bit_bnot(lo)), u32(bit_bnot(hi)))
-end
-local function BADD(a, b)
-  local al, ah = words(a); local bl, bh = words(b)
-  local lo = al + bl
-  return pack(lo % 0x100000000, ah + bh + math.floor(lo / 0x100000000))
-end
-local function BSUB(a, b) return BADD(a, BADD(bnot(b), 1)) end
-local function lshift(a, n)
-  n = n % 64; if n == 0 then return a end
-  local lo, hi = words(a)
-  if n < 32 then
-    return pack(u32(bit_lshift(lo, n)),
-      u32(bit_bor(bit_lshift(hi, n), bit_rshift(lo, 32 - n))))
-  end
-  return pack(0, u32(bit_lshift(lo, n - 32)))
-end
-local function rshift(a, n)
-  n = n % 64; if n == 0 then return a end
-  local lo, hi = words(a)
-  if n < 32 then
-    return pack(u32(bit_bor(bit_rshift(lo, n), bit_lshift(hi, 32 - n))),
-      u32(bit_rshift(hi, n)))
-  end
-  return pack(u32(bit_rshift(hi, n - 32)), 0)
-end
-local function sra(a, n)
-  n = n % 64; if n == 0 then return a end
-  local _, hi = words(a)
-  local r = rshift(a, n)
-  if hi >= 0x80000000 then return bor(r, bnot(rshift(-1, n))) end
-  return r
-end
-local function sext(v, bits)
-  if bits >= 64 then return v end
-  local m = lshift(1, bits - 1)
-  local top = BADD(lshift(1, bits), -1)
-  v = band(v, top)
-  if band(v, m) ~= 0 then return bor(v, bnot(top)) end
-  return v
-end
-local function signed(v)
-  local lo, hi = words(v)
-  if hi >= 0x80000000 then hi = hi - 0x100000000 end
-  return hi * 0x100000000 + lo
-end
-local function ult(a, b)
-  local al, ah = words(a); local bl, bh = words(b)
-  if ah ~= bh then return ah < bh end
-  return al < bl
-end
-local function SLT(a, b) return signed(a) < signed(b) end
-local function ULT(a, b) return ult(a, b) end
-local function SRA(a, n) return sra(a, n) end
-local function SEXT(v, bits) return sext(v, bits) end
-local function mul(a, b)
-  local al, ah = words(a); local bl, bh = words(b)
-  local lo, hi = mul32(al, bl)
-  local l1 = mul32(al, bh); local l2 = mul32(ah, bl)
-  return pack(lo, hi + l1 + l2)
-end
-local function mul128(a, b)
-  local al, ah = words(a); local bl, bh = words(b)
-  local lo00, hi00 = mul32(al, bl)
-  local lo01, hi01 = mul32(al, bh)
-  local lo10, hi10 = mul32(ah, bl)
-  local _, hi11 = mul32(ah, bh)
-  local mid = hi00 + lo01 + lo10
-  return pack(mid % 0x100000000,
-    hi11 + hi01 + hi10 + math.floor(mid / 0x100000000))
-end
-local function mulhu(a, b) return mul128(a, b) end
-local function mulh(a, b)
-  local hi = mulhu(a, b)
-  if SLT(a, 0) then hi = BSUB(hi, b) end
-  if SLT(b, 0) then hi = BSUB(hi, a) end
-  return hi
-end
-local function mulhsu(a, b)
-  local hi = mulhu(a, b)
-  if SLT(a, 0) then hi = BSUB(hi, b) end
-  return hi
-end
-local BAND, BOR, BXOR, BNOT = band, bor, bxor, bnot
-local LSHIFT, RSHIFT = lshift, rshift
-local MIN64 = -0x8000000000000000
-local function idiv(a, b)
-  if b == 0 then return -1 end
-  local sa, sb = signed(a), signed(b)
-  if sa == MIN64 and sb == -1 then return MIN64 end
-  local q = math.floor(sa / sb)
-  if (sa % sb) ~= 0 and ((sa < 0) ~= (sb < 0)) then q = q + 1 end
-  return q
-end
-local function idivu(a, b)
-  if b == 0 then return -1 end
-  local ua, ub = tonum(a), tonum(b)
-  if ua < 0 then ua = ua + 0x10000000000000000 end
-  if ub < 0 then ub = ub + 0x10000000000000000 end
-  return math.floor(ua / ub)
-end
-local function irem(a, b)
-  if b == 0 then return a end
-  local sa, sb = signed(a), signed(b)
-  if sa == MIN64 and sb == -1 then return 0 end
-  return BSUB(a, mul(idiv(a, b), b))
-end
-local function iremu(a, b)
-  if b == 0 then return a end
-  local ua = a < 0 and a + 0x10000000000000000 or a
-  local ub = b < 0 and b + 0x10000000000000000 or b
-  return ua % ub
-end
-local function norm(v) return v end
-local function sext32(v) return sext(v, 32) end
-
--- `bits` alias used by the FP helpers below (kept from the original ISA file).
-local bits = { pack = pack, lohi = lohi, low32 = low32,
-  f2bits = f2bits, bits2f = bits2f, d2bits = d2bits, bits2d = bits2d,
-  round_s = f32 }
-
--- Register access through host methods.
-local function rd(i)
-  if i == 0 then return 0 end
-  return pack(X:read(i))
-end
-local function wr(i, v)
-  if i == 0 then return end
-  local lo, hi = lohi(v)
-  X:write(i, lo, hi)
-end
-local function frd(i) return FR:read(i) end
-local function fwr(i, v) FR:write(i, v) end
-local function fsign(x) local _, hi = d2bits(x); return hi >= 0x80000000 end
-
--- CSR / memory hand-off uses the exact 32-bit halves.
-local function csr_read(n)
-  local lo, hi = Csr:words64(n)
-  return pack(lo, hi)
-end
-local function csr_write(n, v)
-  local lo, hi = lohi(v)
-  Csr:write(n, lo, hi)
-end
-local reservation = nil
-local function store_mem(width, addr, v)
-  reservation = nil
-  if width == 8 then
-    local lo, hi = lohi(v)
-    Mem:write64(addr, lo, hi)
-  else
-    Mem:write(width, addr, low32(v))
-  end
-end
-
--- Angel ABI: PC arithmetic is 32-bit, results sign-extended to 64 bits.
-local function link_value()
-  if legacy then return sext32(BADD(pc, 4)) end
-  return BADD(pc, 4)
-end
-local function auipc_value(imm)
-  local uimm = lshift(imm, 12)
-  if legacy then return sext32(BADD(BAND(pc, 0xFFFFF000), uimm)) end
-  return BADD(pc, sext32(uimm))
-end
-local function jal_target(imm)
-  if legacy then return sext32(BADD(BAND(pc, 0xFFFFFFFF), imm)) end
-  return BADD(pc, imm)
-end
-local function jalr_target(rs1, imm)
-  if legacy then return sext32(BADD(BAND(rs1, 0xFFFFFFFF), imm)) end
-  return BAND(BADD(rs1, imm), BNOT(1))
-end
-local function next_pc(len)
-  if legacy then return sext32(BADD(pc, len)) end
-  return BADD(pc, len)
-end
-function br(f, cond) set_pc(cond and jal_target(f.imm) or next_pc(4)) end
-
-local function amo(f, width, op)
-  local addr = rd(f.xs1)
-  local old
-  if width == 8 then local lo, hi = Mem:words64(addr); old = pack(lo, hi)
-  else old = Mem:read(width, addr) end
-  local a, b = old, rd(f.xs2)
-  if width == 4 then a, b = sext(old, 32), sext32(b) end
-  local new = op(a, b)
-  if width == 4 then new = BAND(new, 0xFFFFFFFF) end
-  store_mem(width, addr, new)
-  wr(f.xd, width == 4 and sext(old, 32) or old)
-end
-local function lr(f, width)
-  local addr = rd(f.xs1); reservation = addr
-  local v
-  if width == 8 then local lo, hi = Mem:words64(addr); v = pack(lo, hi)
-  else v = sext(Mem:read(width, addr), 32) end
-  wr(f.xd, v)
-end
-local function sc(f, width)
-  local addr = rd(f.xs1)
-  if reservation ~= addr then wr(f.xd, 1); return end
-  store_mem(width, addr, rd(f.xs2)); reservation = nil; wr(f.xd, 0)
-end
 
 -- ---------------------------------------------------------------------------
 -- Instruction table
 -- ---------------------------------------------------------------------------
-local insns = {}
-local seen_name, seen_enc = {}, {}
-local function insn(t)
-  local name = t.name
-  assert(type(name) == "string" and name ~= "", "insn: missing name")
-  assert(not seen_name[name], "duplicate insn name: " .. name)
-  assert(type(t.asm) == "string" and t.asm ~= "", name .. ": missing asm")
-  assert(type(t.exec) == "function", name .. ": exec must be a function")
-  local len = t.len or 32
-  assert(len == 16 or len == 32, name .. ": len must be 16 or 32")
-  local hi_mask = 2 ^ len - 1
-  assert(t.match and t.mask, name .. ": missing match/mask")
-  assert(t.match >= 0 and t.match <= hi_mask, name .. ": match out of range")
-  assert(t.mask >= 0 and t.mask <= hi_mask, name .. ": mask out of range")
-  assert(bit_band(t.match, bit_bnot(t.mask)) % 0x100000000 == 0,
-    name .. ": match has bits outside mask")
-  local enc_key = tostring(len) .. ":" .. string.format("%X/%X", t.match, t.mask)
-  assert(not seen_enc[enc_key], "duplicate encoding: " .. name)
-  seen_enc[enc_key] = name
-  if t.vars then
-    for fname, spec in pairs(t.vars) do
-      local segs = type(spec[1]) == "table" and spec or { spec }
-      for _, sg in ipairs(segs) do
-        assert(type(sg) == "table" and #sg >= 2, name .. "." .. fname .. ": bad segment")
-        assert(sg[1] >= sg[2] and sg[1] <= len - 1 and sg[2] >= 0,
-          name .. "." .. fname .. ": bit range out of bounds")
-      end
-    end
-  end
-  seen_name[name] = true
-  insns[#insns + 1] = t
-end
-
--- fnidx: 整型寄存器 <-> 浮点寄存器
-local function fmvxw(f)
-  local w = f2bits(frd(f.xs1))
-  wr(f.xd, w >= 0x80000000 and w - 0x100000000 or w)
-end
-
-local function fmvxd(f)
-  local lo, hi = d2bits(frd(f.xs1))
-  wr(f.xd, bits.pack(lo, hi))
-end
-
-local function fmvwx(f) fwr(f.xd, bits2f(BAND(rd(f.xs1), 0xFFFFFFFF))) end
-
-local function fmvdx(f)
-  local lo, hi = bits.lohi(rd(f.xs1))
-  fwr(f.xd, bits2d(lo, hi))
-end
-
-local function fsgn(f)
-  local a, b = frd(f.xs1), frd(f.xs2)
-  local mag = math.abs(a)
-  local neg
-  if f.rm == 0 then neg = fsign(b)
-  elseif f.rm == 1 then neg = not fsign(b)
-  elseif f.rm == 2 then neg = fsign(a) ~= fsign(b)
-  else return raise(2) end
-  fwr(f.xd, neg and -mag or mag)
-end
-
-local function fminmax(f, want_max)
-  local a, b = frd(f.xs1), frd(f.xs2)
-  if a ~= a then fwr(f.xd, b) return end
-  if b ~= b then fwr(f.xd, a) return end
-  if a == 0 and b == 0 then
-    -- 0 的符号位：min 取负零，max 取正零
-    if want_max then fwr(f.xd, fsign(a) and b or a)
-    else fwr(f.xd, fsign(a) and a or b) end
-    return
-  end
-  if want_max then fwr(f.xd, a > b and a or b) else fwr(f.xd, a < b and a or b) end
-end
-
-local function fcmp(f)
-  local a, b = frd(f.xs1), frd(f.xs2)
-  local r
-  if f.rm == 2 then r = a == b
-  elseif f.rm == 1 then r = a < b
-  elseif f.rm == 0 then r = a <= b
-  else return raise(2) end
-  wr(f.xd, r and 1 or 0)
-end
-
-local I32MIN, I32MAX, U32MAX = -0x80000000, 0x7FFFFFFF, 0xFFFFFFFF
-local I64MAX = bits.pack(0xFFFFFFFF, 0x7FFFFFFF)
-local TWO63 = 9223372036854775808.0
-
-local function rne(x)
-  local r = math.floor(x)
-  local d = x - r
-  if d > 0.5 then return r + 1 end
-  if d == 0.5 and (r % 2) ~= 0 then return r + 1 end
-  return r
-end
-
-local function cvt_w(x)
-  if x ~= x then return I32MAX end
-  if x <= I32MIN then return I32MIN end
-  if x >= I32MAX then return I32MAX end
-  return rne(x)
-end
-
-local function cvt_wu(x)
-  if x ~= x or x <= 0 then return 0 end
-  if x >= U32MAX then return U32MAX end
-  return rne(x)
-end
-
-local function cvt_l(x)
-  if x ~= x then return I64MAX end
-  if x <= -TWO63 then return -TWO63 end
-  if x >= TWO63 then return I64MAX end
-  return rne(x)
-end
-
-local function cvt_lu(x)
-  if x ~= x or x <= 0 then return 0 end
-  if x >= TWO63 * 2 then return -1 end
-  return rne(x)
-end
-
-local function fclassbits(neg, exp, frac, maxexp)
-  if exp == maxexp then
-    if frac then return 512 end              -- qNaN
-    return neg and 1 or 128                  -- -inf / +inf
-  end
-  if exp == 0 then
-    if frac then return neg and 4 or 32 end  -- 次正规数
-    return neg and 8 or 16                   -- -0 / +0
-  end
-  return neg and 2 or 64
-end
-
-local function fclassd(x)
-  local lo, hi = d2bits(x)
-  return fclassbits(hi >= 0x80000000, BAND(RSHIFT(hi, 20), 0x7FF),
-    BAND(hi, 0xFFFFF) ~= 0 or lo ~= 0, 0x7FF)
-end
-
-local function fclasss(x)
-  local w = f2bits(x)
-  return fclassbits(w >= 0x80000000, BAND(RSHIFT(w, 23), 0xFF),
-    BAND(w, 0x7FFFFF) ~= 0, 0xFF)
-end
-
-local function ffma(f, negmul, negadd, single)
-  local a, b, c = frd(f.xs1), frd(f.xs2), frd(f.xs3)
-  if single then a, b, c = f32(a), f32(b), f32(c) end
-  local r = a * b
-  if negmul then r = -r end
-  if negadd then r = r - c else r = r + c end
-  if single then r = f32(r) end
-  fwr(f.xd, r)
-end
-
 insn{
   name  = "add",
   asm   = "add %xd, %xs1, %xs2",
@@ -466,7 +51,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BADD(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.BADD(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "sub",
@@ -477,7 +62,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BSUB(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.BSUB(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "sll",
@@ -488,7 +73,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, LSHIFT(rd(f.xs1), BAND(rd(f.xs2), 63))) end,
+  exec  = function(f) env.wr(f.xd, env.LSHIFT(env.rd(f.xs1), env.BAND(env.rd(f.xs2), 63))) end,
 }
 insn{
   name  = "slt",
@@ -499,7 +84,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, SLT(rd(f.xs1), rd(f.xs2)) and 1 or 0) end,
+  exec  = function(f) env.wr(f.xd, env.SLT(env.rd(f.xs1), env.rd(f.xs2)) and 1 or 0) end,
 }
 insn{
   name  = "sltu",
@@ -510,7 +95,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, ULT(rd(f.xs1), rd(f.xs2)) and 1 or 0) end,
+  exec  = function(f) env.wr(f.xd, env.ULT(env.rd(f.xs1), env.rd(f.xs2)) and 1 or 0) end,
 }
 insn{
   name  = "xor",
@@ -521,7 +106,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BXOR(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.BXOR(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "srl",
@@ -532,7 +117,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, RSHIFT(rd(f.xs1), BAND(rd(f.xs2), 63))) end,
+  exec  = function(f) env.wr(f.xd, env.RSHIFT(env.rd(f.xs1), env.BAND(env.rd(f.xs2), 63))) end,
 }
 insn{
   name  = "sra",
@@ -543,7 +128,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, SRA(rd(f.xs1), BAND(rd(f.xs2), 63))) end,
+  exec  = function(f) env.wr(f.xd, env.SRA(env.rd(f.xs1), env.BAND(env.rd(f.xs2), 63))) end,
 }
 insn{
   name  = "or",
@@ -554,7 +139,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BOR(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.BOR(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "and",
@@ -565,7 +150,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BAND(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.BAND(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "addi",
@@ -576,7 +161,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BADD(rd(f.xs1), f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.BADD(env.rd(f.xs1), f.imm)) end,
 }
 insn{
   name  = "slti",
@@ -587,7 +172,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, SLT(rd(f.xs1), f.imm) and 1 or 0) end,
+  exec  = function(f) env.wr(f.xd, env.SLT(env.rd(f.xs1), f.imm) and 1 or 0) end,
 }
 insn{
   name  = "sltiu",
@@ -598,7 +183,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, ULT(rd(f.xs1), f.imm) and 1 or 0) end,
+  exec  = function(f) env.wr(f.xd, env.ULT(env.rd(f.xs1), f.imm) and 1 or 0) end,
 }
 insn{
   name  = "xori",
@@ -609,7 +194,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BXOR(rd(f.xs1), f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.BXOR(env.rd(f.xs1), f.imm)) end,
 }
 insn{
   name  = "ori",
@@ -620,7 +205,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BOR(rd(f.xs1), f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.BOR(env.rd(f.xs1), f.imm)) end,
 }
 insn{
   name  = "andi",
@@ -631,7 +216,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, BAND(rd(f.xs1), f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.BAND(env.rd(f.xs1), f.imm)) end,
 }
 insn{
   name  = "slli",
@@ -642,7 +227,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, LSHIFT(rd(f.xs1), f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.LSHIFT(env.rd(f.xs1), f.imm)) end,
 }
 insn{
   name  = "srli",
@@ -653,7 +238,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, RSHIFT(rd(f.xs1), f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.RSHIFT(env.rd(f.xs1), f.imm)) end,
 }
 insn{
   name  = "srai",
@@ -664,7 +249,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, SRA(rd(f.xs1), f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.SRA(env.rd(f.xs1), f.imm)) end,
 }
 insn{
   name  = "lui",
@@ -674,7 +259,7 @@ insn{
     imm  = {31,12},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext32(LSHIFT(f.imm, 12))) end,
+  exec  = function(f) env.wr(f.xd, env.sext32(env.LSHIFT(f.imm, 12))) end,
 }
 insn{
   name  = "auipc",
@@ -684,7 +269,7 @@ insn{
     imm  = {31,12},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, auipc_value(f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.auipc_value(f.imm)) end,
 }
 insn{
   name  = "addw",
@@ -695,7 +280,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext32(BADD(sext32(rd(f.xs1)), sext32(rd(f.xs2))))) end,
+  exec  = function(f) env.wr(f.xd, env.sext32(env.BADD(env.sext32(env.rd(f.xs1)), env.sext32(env.rd(f.xs2))))) end,
 }
 insn{
   name  = "subw",
@@ -706,7 +291,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext32(BSUB(sext32(rd(f.xs1)), sext32(rd(f.xs2))))) end,
+  exec  = function(f) env.wr(f.xd, env.sext32(env.BSUB(env.sext32(env.rd(f.xs1)), env.sext32(env.rd(f.xs2))))) end,
 }
 insn{
   name  = "sllw",
@@ -717,7 +302,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext32(LSHIFT(sext32(rd(f.xs1)), BAND(rd(f.xs2), 31)))) end,
+  exec  = function(f) env.wr(f.xd, env.sext32(env.LSHIFT(env.sext32(env.rd(f.xs1)), env.BAND(env.rd(f.xs2), 31)))) end,
 }
 insn{
   name  = "srlw",
@@ -729,7 +314,7 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    wr(f.xd, sext32(BAND(RSHIFT(BAND(rd(f.xs1), 0xFFFFFFFF), BAND(rd(f.xs2), 31)), 0xFFFFFFFF)))
+    env.wr(f.xd, env.sext32(env.BAND(env.RSHIFT(env.BAND(env.rd(f.xs1), 0xFFFFFFFF), env.BAND(env.rd(f.xs2), 31)), 0xFFFFFFFF)))
   end,
 }
 insn{
@@ -741,7 +326,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext32(SRA(sext32(rd(f.xs1)), BAND(rd(f.xs2), 31)))) end,
+  exec  = function(f) env.wr(f.xd, env.sext32(env.SRA(env.sext32(env.rd(f.xs1)), env.BAND(env.rd(f.xs2), 31)))) end,
 }
 insn{
   name  = "addiw",
@@ -752,7 +337,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext32(BADD(sext32(rd(f.xs1)), f.imm))) end,
+  exec  = function(f) env.wr(f.xd, env.sext32(env.BADD(env.sext32(env.rd(f.xs1)), f.imm))) end,
 }
 insn{
   name  = "slliw",
@@ -763,7 +348,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext32(LSHIFT(sext32(rd(f.xs1)), f.imm))) end,
+  exec  = function(f) env.wr(f.xd, env.sext32(env.LSHIFT(env.sext32(env.rd(f.xs1)), f.imm))) end,
 }
 insn{
   name  = "srliw",
@@ -775,7 +360,7 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    wr(f.xd, sext32(BAND(RSHIFT(BAND(rd(f.xs1), 0xFFFFFFFF), f.imm), 0xFFFFFFFF)))
+    env.wr(f.xd, env.sext32(env.BAND(env.RSHIFT(env.BAND(env.rd(f.xs1), 0xFFFFFFFF), f.imm), 0xFFFFFFFF)))
   end,
 }
 insn{
@@ -787,7 +372,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext32(SRA(sext32(rd(f.xs1)), f.imm))) end,
+  exec  = function(f) env.wr(f.xd, env.sext32(env.SRA(env.sext32(env.rd(f.xs1)), f.imm))) end,
 }
 insn{
   name  = "mul",
@@ -798,7 +383,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, mul(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.mul(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "mulh",
@@ -809,7 +394,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, mulh(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.mulh(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "mulhsu",
@@ -820,7 +405,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, mulhsu(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.mulhsu(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "mulhu",
@@ -831,7 +416,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, mulhu(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.mulhu(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "div",
@@ -842,7 +427,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, idiv(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.idiv(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "divu",
@@ -853,7 +438,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, idivu(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.idivu(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "rem",
@@ -864,7 +449,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, irem(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.irem(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "remu",
@@ -875,7 +460,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, iremu(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.wr(f.xd, env.iremu(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "mulw",
@@ -886,7 +471,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext32(mul(sext32(rd(f.xs1)), sext32(rd(f.xs2))))) end,
+  exec  = function(f) env.wr(f.xd, env.sext32(env.mul(env.sext32(env.rd(f.xs1)), env.sext32(env.rd(f.xs2))))) end,
 }
 insn{
   name  = "divw",
@@ -897,7 +482,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext32(idiv(sext32(rd(f.xs1)), sext32(rd(f.xs2))))) end,
+  exec  = function(f) env.wr(f.xd, env.sext32(env.idiv(env.sext32(env.rd(f.xs1)), env.sext32(env.rd(f.xs2))))) end,
 }
 insn{
   name  = "divuw",
@@ -908,7 +493,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext32(idivu(sext32(rd(f.xs1)), sext32(rd(f.xs2))))) end,
+  exec  = function(f) env.wr(f.xd, env.sext32(env.idivu(env.sext32(env.rd(f.xs1)), env.sext32(env.rd(f.xs2))))) end,
 }
 insn{
   name  = "remw",
@@ -919,7 +504,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext32(irem(sext32(rd(f.xs1)), sext32(rd(f.xs2))))) end,
+  exec  = function(f) env.wr(f.xd, env.sext32(env.irem(env.sext32(env.rd(f.xs1)), env.sext32(env.rd(f.xs2))))) end,
 }
 insn{
   name  = "remuw",
@@ -930,7 +515,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, sext32(iremu(sext32(rd(f.xs1)), sext32(rd(f.xs2))))) end,
+  exec  = function(f) env.wr(f.xd, env.sext32(env.iremu(env.sext32(env.rd(f.xs1)), env.sext32(env.rd(f.xs2))))) end,
 }
 insn{
   name  = "lr.w",
@@ -941,7 +526,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) lr(f, 4) end,
+  exec  = function(f) env.lr(f, 4) end,
 }
 insn{
   name  = "sc.w",
@@ -952,7 +537,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) sc(f, 4) end,
+  exec  = function(f) env.sc(f, 4) end,
 }
 insn{
   name  = "amoswap.w",
@@ -963,7 +548,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 4, function(a, b) return b end) end,
+  exec  = function(f) env.amo(f, 4, function(a, b) return b end) end,
 }
 insn{
   name  = "amoadd.w",
@@ -974,7 +559,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 4, BADD) end,
+  exec  = function(f) env.amo(f, 4, env.BADD) end,
 }
 insn{
   name  = "amoxor.w",
@@ -985,7 +570,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 4, BXOR) end,
+  exec  = function(f) env.amo(f, 4, env.BXOR) end,
 }
 insn{
   name  = "amoor.w",
@@ -996,7 +581,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 4, BOR) end,
+  exec  = function(f) env.amo(f, 4, env.BOR) end,
 }
 insn{
   name  = "amoand.w",
@@ -1007,7 +592,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 4, BAND) end,
+  exec  = function(f) env.amo(f, 4, env.BAND) end,
 }
 insn{
   name  = "amomin.w",
@@ -1018,7 +603,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 4, function(a, b) return SLT(a, b) and a or b end) end,
+  exec  = function(f) env.amo(f, 4, function(a, b) return env.SLT(a, b) and a or b end) end,
 }
 insn{
   name  = "amomax.w",
@@ -1029,7 +614,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 4, function(a, b) return SLT(a, b) and b or a end) end,
+  exec  = function(f) env.amo(f, 4, function(a, b) return env.SLT(a, b) and b or a end) end,
 }
 insn{
   name  = "amominu.w",
@@ -1040,7 +625,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 4, function(a, b) return ULT(a, b) and a or b end) end,
+  exec  = function(f) env.amo(f, 4, function(a, b) return env.ULT(a, b) and a or b end) end,
 }
 insn{
   name  = "amomaxu.w",
@@ -1051,7 +636,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 4, function(a, b) return ULT(a, b) and b or a end) end,
+  exec  = function(f) env.amo(f, 4, function(a, b) return env.ULT(a, b) and b or a end) end,
 }
 insn{
   name  = "lr.d",
@@ -1062,7 +647,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) lr(f, 8) end,
+  exec  = function(f) env.lr(f, 8) end,
 }
 insn{
   name  = "sc.d",
@@ -1073,7 +658,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) sc(f, 8) end,
+  exec  = function(f) env.sc(f, 8) end,
 }
 insn{
   name  = "amoswap.d",
@@ -1084,7 +669,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 8, function(a, b) return b end) end,
+  exec  = function(f) env.amo(f, 8, function(a, b) return b end) end,
 }
 insn{
   name  = "amoadd.d",
@@ -1095,7 +680,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 8, BADD) end,
+  exec  = function(f) env.amo(f, 8, env.BADD) end,
 }
 insn{
   name  = "amoxor.d",
@@ -1106,7 +691,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 8, BXOR) end,
+  exec  = function(f) env.amo(f, 8, env.BXOR) end,
 }
 insn{
   name  = "amoor.d",
@@ -1117,7 +702,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 8, BOR) end,
+  exec  = function(f) env.amo(f, 8, env.BOR) end,
 }
 insn{
   name  = "amoand.d",
@@ -1128,7 +713,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 8, BAND) end,
+  exec  = function(f) env.amo(f, 8, env.BAND) end,
 }
 insn{
   name  = "amomin.d",
@@ -1139,7 +724,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 8, function(a, b) return SLT(a, b) and a or b end) end,
+  exec  = function(f) env.amo(f, 8, function(a, b) return env.SLT(a, b) and a or b end) end,
 }
 insn{
   name  = "amomax.d",
@@ -1150,7 +735,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 8, function(a, b) return SLT(a, b) and b or a end) end,
+  exec  = function(f) env.amo(f, 8, function(a, b) return env.SLT(a, b) and b or a end) end,
 }
 insn{
   name  = "amominu.d",
@@ -1161,7 +746,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 8, function(a, b) return ULT(a, b) and a or b end) end,
+  exec  = function(f) env.amo(f, 8, function(a, b) return env.ULT(a, b) and a or b end) end,
 }
 insn{
   name  = "amomaxu.d",
@@ -1172,7 +757,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) amo(f, 8, function(a, b) return ULT(a, b) and b or a end) end,
+  exec  = function(f) env.amo(f, 8, function(a, b) return env.ULT(a, b) and b or a end) end,
 }
 insn{
   name  = "lb",
@@ -1183,7 +768,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, SEXT(Mem:read(1, BADD(rd(f.xs1), f.imm)), 8)) end,
+  exec  = function(f) env.wr(f.xd, env.SEXT(env.mem_read(1, env.BADD(env.rd(f.xs1), f.imm)), 8)) end,
 }
 insn{
   name  = "lh",
@@ -1194,7 +779,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, SEXT(Mem:read(2, BADD(rd(f.xs1), f.imm)), 16)) end,
+  exec  = function(f) env.wr(f.xd, env.SEXT(env.mem_read(2, env.BADD(env.rd(f.xs1), f.imm)), 16)) end,
 }
 insn{
   name  = "lw",
@@ -1205,7 +790,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, SEXT(Mem:read(4, BADD(rd(f.xs1), f.imm)), 32)) end,
+  exec  = function(f) env.wr(f.xd, env.SEXT(env.mem_read(4, env.BADD(env.rd(f.xs1), f.imm)), 32)) end,
 }
 insn{
   name  = "ld",
@@ -1217,8 +802,8 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local lo, hi = Mem:words64(BADD(rd(f.xs1), f.imm))
-    wr(f.xd, bits.pack(lo, hi))
+    local lo, hi = env.mem_words64(env.BADD(env.rd(f.xs1), f.imm))
+    env.wr(f.xd, env.bits.pack(lo, hi))
   end,
 }
 insn{
@@ -1230,7 +815,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, Mem:read(1, BADD(rd(f.xs1), f.imm))) end,
+  exec  = function(f) env.wr(f.xd, env.mem_read(1, env.BADD(env.rd(f.xs1), f.imm))) end,
 }
 insn{
   name  = "lhu",
@@ -1241,7 +826,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, Mem:read(2, BADD(rd(f.xs1), f.imm))) end,
+  exec  = function(f) env.wr(f.xd, env.mem_read(2, env.BADD(env.rd(f.xs1), f.imm))) end,
 }
 insn{
   name  = "lwu",
@@ -1252,7 +837,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, Mem:read(4, BADD(rd(f.xs1), f.imm))) end,
+  exec  = function(f) env.wr(f.xd, env.mem_read(4, env.BADD(env.rd(f.xs1), f.imm))) end,
 }
 insn{
   name  = "sb",
@@ -1263,7 +848,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) store_mem(1, BADD(rd(f.xs1), f.imm), rd(f.xs2)) end,
+  exec  = function(f) env.store_mem(1, env.BADD(env.rd(f.xs1), f.imm), env.rd(f.xs2)) end,
 }
 insn{
   name  = "sh",
@@ -1274,7 +859,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) store_mem(2, BADD(rd(f.xs1), f.imm), rd(f.xs2)) end,
+  exec  = function(f) env.store_mem(2, env.BADD(env.rd(f.xs1), f.imm), env.rd(f.xs2)) end,
 }
 insn{
   name  = "sw",
@@ -1285,7 +870,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) store_mem(4, BADD(rd(f.xs1), f.imm), rd(f.xs2)) end,
+  exec  = function(f) env.store_mem(4, env.BADD(env.rd(f.xs1), f.imm), env.rd(f.xs2)) end,
 }
 insn{
   name  = "sd",
@@ -1296,7 +881,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) store_mem(8, BADD(rd(f.xs1), f.imm), rd(f.xs2)) end,
+  exec  = function(f) env.store_mem(8, env.BADD(env.rd(f.xs1), f.imm), env.rd(f.xs2)) end,
 }
 insn{
   name  = "beq",
@@ -1307,7 +892,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) br(f, rd(f.xs1) == rd(f.xs2)) end,
+  exec  = function(f) env.br(f, env.rd(f.xs1) == env.rd(f.xs2)) end,
 }
 insn{
   name  = "bne",
@@ -1318,7 +903,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) br(f, rd(f.xs1) ~= rd(f.xs2)) end,
+  exec  = function(f) env.br(f, env.rd(f.xs1) ~= env.rd(f.xs2)) end,
 }
 insn{
   name  = "blt",
@@ -1329,7 +914,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) br(f, SLT(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.br(f, env.SLT(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "bge",
@@ -1340,7 +925,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) br(f, not SLT(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.br(f, not env.SLT(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "bltu",
@@ -1351,7 +936,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) br(f, ULT(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.br(f, env.ULT(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "bgeu",
@@ -1362,7 +947,7 @@ insn{
     xs2  = {24,20},
     xs1  = {19,15},
   },
-  exec  = function(f) br(f, not ULT(rd(f.xs1), rd(f.xs2))) end,
+  exec  = function(f) env.br(f, not env.ULT(env.rd(f.xs1), env.rd(f.xs2))) end,
 }
 insn{
   name  = "jal",
@@ -1372,7 +957,7 @@ insn{
     imm  = {{31,31},{19,12},{20,20},{30,21}, signed=true, shift=1},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, link_value()); set_pc(jal_target(f.imm)) end,
+  exec  = function(f) env.wr(f.xd, env.link_value()); env.setpc(env.jal_target(f.imm)) end,
 }
 insn{
   name  = "jalr",
@@ -1384,8 +969,8 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    wr(f.xd, link_value())
-    set_pc(jalr_target(rd(f.xs1), f.imm))
+    env.wr(f.xd, env.link_value())
+    env.setpc(env.jalr_target(env.rd(f.xs1), f.imm))
   end,
 }
 insn{
@@ -1398,9 +983,9 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local old = csr_read(f.csr)
-    if f.xs1 ~= 0 then csr_write(f.csr, rd(f.xs1)) end
-    wr(f.xd, old)
+    local old = env.csr_read(f.csr)
+    if f.xs1 ~= 0 then env.csr_write(f.csr, env.rd(f.xs1)) end
+    env.wr(f.xd, old)
   end,
 }
 insn{
@@ -1413,9 +998,9 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local old = csr_read(f.csr)
-    if f.xs1 ~= 0 then csr_write(f.csr, BOR(old, rd(f.xs1))) end
-    wr(f.xd, old)
+    local old = env.csr_read(f.csr)
+    if f.xs1 ~= 0 then env.csr_write(f.csr, env.BOR(old, env.rd(f.xs1))) end
+    env.wr(f.xd, old)
   end,
 }
 insn{
@@ -1428,9 +1013,9 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local old = csr_read(f.csr)
-    if f.xs1 ~= 0 then csr_write(f.csr, BAND(old, BNOT(rd(f.xs1)))) end
-    wr(f.xd, old)
+    local old = env.csr_read(f.csr)
+    if f.xs1 ~= 0 then env.csr_write(f.csr, env.BAND(old, env.BNOT(env.rd(f.xs1)))) end
+    env.wr(f.xd, old)
   end,
 }
 insn{
@@ -1443,9 +1028,9 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local old = csr_read(f.csr)
-    if f.uimm ~= 0 then csr_write(f.csr, f.uimm) end
-    wr(f.xd, old)
+    local old = env.csr_read(f.csr)
+    if f.uimm ~= 0 then env.csr_write(f.csr, f.uimm) end
+    env.wr(f.xd, old)
   end,
 }
 insn{
@@ -1458,9 +1043,9 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local old = csr_read(f.csr)
-    if f.uimm ~= 0 then csr_write(f.csr, BOR(old, f.uimm)) end
-    wr(f.xd, old)
+    local old = env.csr_read(f.csr)
+    if f.uimm ~= 0 then env.csr_write(f.csr, env.BOR(old, f.uimm)) end
+    env.wr(f.xd, old)
   end,
 }
 insn{
@@ -1473,9 +1058,9 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local old = csr_read(f.csr)
-    if f.uimm ~= 0 then csr_write(f.csr, BAND(old, BNOT(f.uimm))) end
-    wr(f.xd, old)
+    local old = env.csr_read(f.csr)
+    if f.uimm ~= 0 then env.csr_write(f.csr, env.BAND(old, env.BNOT(f.uimm))) end
+    env.wr(f.xd, old)
   end,
 }
 insn{
@@ -1497,35 +1082,35 @@ insn{
   asm   = "ecall",
   match = 0x00000073, mask = 0xFFFFFFFF,
   vars  = {},
-  exec  = function(f) raise(LEGACY and 6 or 11) end,
+  exec  = function(f) env.raise(env.legacy and 6 or 11) end,
 }
 insn{
   name  = "ebreak",
   asm   = "ebreak",
   match = 0x00100073, mask = 0xFFFFFFFF,
   vars  = {},
-  exec  = function(f) raise(LEGACY and 3 or 2) end,
+  exec  = function(f) env.raise(env.legacy and 3 or 2) end,
 }
 insn{
   name  = "sret",
   asm   = "sret",
   match = 0x80000073, mask = 0xFFFFFFFF, jumps = true,
   vars  = {},
-  exec  = function(f) mret() end,
+  exec  = function(f) env.mret() end,
 }
 insn{
   name  = "mret",
   asm   = "mret",
   match = 0x30200073, mask = 0xFFFFFFFF, jumps = true,
   vars  = {},
-  exec  = function(f) mret() end,
+  exec  = function(f) env.mret() end,
 }
 insn{
   name  = "wfi",
   asm   = "wfi",
   match = 0x10500073, mask = 0xFFFFFFFF,
   vars  = {},
-  exec  = function(f) wfi() end,
+  exec  = function(f) env.wfi() end,
 }
 insn{
   name  = "fld",
@@ -1537,8 +1122,8 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    local lo, hi = Mem:words64(BADD(rd(f.xs1), f.imm))
-    fwr(f.xd, bits2d(lo, hi))
+    local lo, hi = env.mem_words64(env.BADD(env.rd(f.xs1), f.imm))
+    env.fwr(f.xd, env.bits2d(lo, hi))
   end,
 }
 insn{
@@ -1551,7 +1136,7 @@ insn{
     xd   = {11,7},
   },
   exec  = function(f)
-    fwr(f.xd, bits2f(BAND(Mem:read(4, BADD(rd(f.xs1), f.imm)), 0xFFFFFFFF)))
+    env.fwr(f.xd, env.bits2f(env.BAND(env.mem_read(4, env.BADD(env.rd(f.xs1), f.imm)), 0xFFFFFFFF)))
   end,
 }
 insn{
@@ -1564,8 +1149,8 @@ insn{
     xs1  = {19,15},
   },
   exec  = function(f)
-    local lo, hi = d2bits(frd(f.xs2))
-    Mem:write64(BADD(rd(f.xs1), f.imm), lo, hi)
+    local lo, hi = env.d2bits(env.frd(f.xs2))
+    env.mem_write64(env.BADD(env.rd(f.xs1), f.imm), lo, hi)
   end,
 }
 insn{
@@ -1578,7 +1163,7 @@ insn{
     xs1  = {19,15},
   },
   exec  = function(f)
-    Mem:write(4, BADD(rd(f.xs1), f.imm), f2bits(frd(f.xs2)))
+    env.mem_write(4, env.BADD(env.rd(f.xs1), f.imm), env.f2bits(env.frd(f.xs2)))
   end,
 }
 insn{
@@ -1591,7 +1176,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) fwr(f.xd, f32(f32(frd(f.xs1)) + f32(frd(f.xs2)))) end,
+  exec  = function(f) env.fwr(f.xd, env.f32(env.f32(env.frd(f.xs1)) + env.f32(env.frd(f.xs2)))) end,
 }
 insn{
   name  = "fadd.d",
@@ -1603,7 +1188,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) fwr(f.xd, frd(f.xs1) + frd(f.xs2)) end,
+  exec  = function(f) env.fwr(f.xd, env.frd(f.xs1) + env.frd(f.xs2)) end,
 }
 insn{
   name  = "fsub.s",
@@ -1615,7 +1200,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) fwr(f.xd, f32(f32(frd(f.xs1)) - f32(frd(f.xs2)))) end,
+  exec  = function(f) env.fwr(f.xd, env.f32(env.f32(env.frd(f.xs1)) - env.f32(env.frd(f.xs2)))) end,
 }
 insn{
   name  = "fsub.d",
@@ -1627,7 +1212,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) fwr(f.xd, frd(f.xs1) - frd(f.xs2)) end,
+  exec  = function(f) env.fwr(f.xd, env.frd(f.xs1) - env.frd(f.xs2)) end,
 }
 insn{
   name  = "fmul.s",
@@ -1639,7 +1224,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) fwr(f.xd, f32(f32(frd(f.xs1)) * f32(frd(f.xs2)))) end,
+  exec  = function(f) env.fwr(f.xd, env.f32(env.f32(env.frd(f.xs1)) * env.f32(env.frd(f.xs2)))) end,
 }
 insn{
   name  = "fmul.d",
@@ -1651,7 +1236,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) fwr(f.xd, frd(f.xs1) * frd(f.xs2)) end,
+  exec  = function(f) env.fwr(f.xd, env.frd(f.xs1) * env.frd(f.xs2)) end,
 }
 insn{
   name  = "fdiv.s",
@@ -1663,7 +1248,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) fwr(f.xd, f32(f32(frd(f.xs1)) / f32(frd(f.xs2)))) end,
+  exec  = function(f) env.fwr(f.xd, env.f32(env.f32(env.frd(f.xs1)) / env.f32(env.frd(f.xs2)))) end,
 }
 insn{
   name  = "fdiv.d",
@@ -1675,7 +1260,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) fwr(f.xd, frd(f.xs1) / frd(f.xs2)) end,
+  exec  = function(f) env.fwr(f.xd, env.frd(f.xs1) / env.frd(f.xs2)) end,
 }
 insn{
   name  = "fsqrt.s",
@@ -1687,7 +1272,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) fwr(f.xd, f32(math.sqrt(f32(frd(f.xs1))))) end,
+  exec  = function(f) env.fwr(f.xd, env.f32(math.sqrt(env.f32(env.frd(f.xs1))))) end,
 }
 insn{
   name  = "fsqrt.d",
@@ -1699,7 +1284,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) fwr(f.xd, math.sqrt(frd(f.xs1))) end,
+  exec  = function(f) env.fwr(f.xd, math.sqrt(env.frd(f.xs1))) end,
 }
 insn{
   name  = "fsgnj.s",
@@ -1711,7 +1296,10 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = fsgn,
+  exec  = function(f)
+    local a, b = env.frd(f.xs1), env.frd(f.xs2)
+    env.fwr(f.xd, env.fsign(b) and -math.abs(a) or math.abs(a))
+  end,
 }
 insn{
   name  = "fsgnj.d",
@@ -1723,7 +1311,10 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = fsgn,
+  exec  = function(f)
+    local a, b = env.frd(f.xs1), env.frd(f.xs2)
+    env.fwr(f.xd, env.fsign(b) and -math.abs(a) or math.abs(a))
+  end,
 }
 insn{
   name  = "fmin.s",
@@ -1735,7 +1326,16 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) fminmax(f, f.rm == 1) end,
+  exec  = function(f)
+    local a, b = env.frd(f.xs1), env.frd(f.xs2)
+    if a ~= a then env.fwr(f.xd, b) return end
+    if b ~= b then env.fwr(f.xd, a) return end
+    if a == 0 and b == 0 then
+      env.fwr(f.xd, env.fsign(a) and a or b)
+      return
+    end
+    env.fwr(f.xd, a < b and a or b)
+  end,
 }
 insn{
   name  = "fmin.d",
@@ -1747,7 +1347,16 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) fminmax(f, f.rm == 1) end,
+  exec  = function(f)
+    local a, b = env.frd(f.xs1), env.frd(f.xs2)
+    if a ~= a then env.fwr(f.xd, b) return end
+    if b ~= b then env.fwr(f.xd, a) return end
+    if a == 0 and b == 0 then
+      env.fwr(f.xd, env.fsign(a) and a or b)
+      return
+    end
+    env.fwr(f.xd, a < b and a or b)
+  end,
 }
 insn{
   name  = "fcmp.s",
@@ -1759,7 +1368,10 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = fcmp,
+  exec  = function(f)
+    local a, b = env.frd(f.xs1), env.frd(f.xs2)
+    env.wr(f.xd, a <= b and 1 or 0)
+  end,
 }
 insn{
   name  = "fcmp.d",
@@ -1771,7 +1383,10 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = fcmp,
+  exec  = function(f)
+    local a, b = env.frd(f.xs1), env.frd(f.xs2)
+    env.wr(f.xd, a <= b and 1 or 0)
+  end,
 }
 insn{
   name  = "fcvt.s.d",
@@ -1783,7 +1398,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) fwr(f.xd, f32(frd(f.xs1))) end,
+  exec  = function(f) env.fwr(f.xd, env.f32(env.frd(f.xs1))) end,
 }
 insn{
   name  = "fcvt.d.s",
@@ -1795,7 +1410,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) fwr(f.xd, frd(f.xs1)) end,
+  exec  = function(f) env.fwr(f.xd, env.frd(f.xs1)) end,
 }
 insn{
   name  = "fcvt.w.s",
@@ -1807,7 +1422,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, cvt_w(f32(frd(f.xs1)))) end,
+  exec  = function(f) env.wr(f.xd, env.cvt_w(env.f32(env.frd(f.xs1)))) end,
 }
 insn{
   name  = "fcvt.wu.s",
@@ -1819,7 +1434,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, cvt_wu(f32(frd(f.xs1)))) end,
+  exec  = function(f) env.wr(f.xd, env.cvt_wu(env.f32(env.frd(f.xs1)))) end,
 }
 insn{
   name  = "fcvt.l.s",
@@ -1831,7 +1446,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, cvt_l(f32(frd(f.xs1)))) end,
+  exec  = function(f) env.wr(f.xd, env.cvt_l(env.f32(env.frd(f.xs1)))) end,
 }
 insn{
   name  = "fcvt.lu.s",
@@ -1843,7 +1458,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, cvt_lu(f32(frd(f.xs1)))) end,
+  exec  = function(f) env.wr(f.xd, env.cvt_lu(env.f32(env.frd(f.xs1)))) end,
 }
 insn{
   name  = "fcvt.w.d",
@@ -1855,7 +1470,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, cvt_w(frd(f.xs1))) end,
+  exec  = function(f) env.wr(f.xd, env.cvt_w(env.frd(f.xs1))) end,
 }
 insn{
   name  = "fcvt.wu.d",
@@ -1867,7 +1482,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, cvt_wu(frd(f.xs1))) end,
+  exec  = function(f) env.wr(f.xd, env.cvt_wu(env.frd(f.xs1))) end,
 }
 insn{
   name  = "fcvt.l.d",
@@ -1879,7 +1494,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, cvt_l(frd(f.xs1))) end,
+  exec  = function(f) env.wr(f.xd, env.cvt_l(env.frd(f.xs1))) end,
 }
 insn{
   name  = "fcvt.lu.d",
@@ -1891,7 +1506,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, cvt_lu(frd(f.xs1))) end,
+  exec  = function(f) env.wr(f.xd, env.cvt_lu(env.frd(f.xs1))) end,
 }
 insn{
   name  = "fmv.x.w",
@@ -1903,7 +1518,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = fmvxw,
+  exec  = env.fmvxw,
 }
 insn{
   name  = "fclass.s",
@@ -1915,7 +1530,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, fclasss(frd(f.xs1))) end,
+  exec  = function(f) env.wr(f.xd, env.fclasss(env.frd(f.xs1))) end,
 }
 insn{
   name  = "fmv.x.d",
@@ -1927,7 +1542,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = fmvxd,
+  exec  = env.fmvxd,
 }
 insn{
   name  = "fclass.d",
@@ -1939,7 +1554,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = function(f) wr(f.xd, fclassd(frd(f.xs1))) end,
+  exec  = function(f) env.wr(f.xd, env.fclassd(env.frd(f.xs1))) end,
 }
 insn{
   name  = "fmv.w.x",
@@ -1951,7 +1566,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = fmvwx,
+  exec  = env.fmvwx,
 }
 insn{
   name  = "fmv.d.x",
@@ -1963,7 +1578,7 @@ insn{
     xs1  = {19,15},
     xd   = {11,7},
   },
-  exec  = fmvdx,
+  exec  = env.fmvdx,
 }
 insn{
   name  = "fmadd.s",
@@ -1976,7 +1591,10 @@ insn{
     rm   = {14,12},
     xd   = {11,7},
   },
-  exec  = function(f) ffma(f, false, false, true) end,
+  exec  = function(f)
+    local a, b, c = env.f32(env.frd(f.xs1)), env.f32(env.frd(f.xs2)), env.f32(env.frd(f.xs3))
+    env.fwr(f.xd, env.f32(a * b + c))
+  end,
 }
 insn{
   name  = "fmadd.d",
@@ -1989,7 +1607,10 @@ insn{
     rm   = {14,12},
     xd   = {11,7},
   },
-  exec  = function(f) ffma(f, false, false, false) end,
+  exec  = function(f)
+    local a, b, c = env.frd(f.xs1), env.frd(f.xs2), env.frd(f.xs3)
+    env.fwr(f.xd, a * b + c)
+  end,
 }
 insn{
   name  = "fmsub.s",
@@ -2002,7 +1623,10 @@ insn{
     rm   = {14,12},
     xd   = {11,7},
   },
-  exec  = function(f) ffma(f, false, true, true) end,
+  exec  = function(f)
+    local a, b, c = env.f32(env.frd(f.xs1)), env.f32(env.frd(f.xs2)), env.f32(env.frd(f.xs3))
+    env.fwr(f.xd, env.f32(a * b - c))
+  end,
 }
 insn{
   name  = "fmsub.d",
@@ -2015,7 +1639,10 @@ insn{
     rm   = {14,12},
     xd   = {11,7},
   },
-  exec  = function(f) ffma(f, false, true, false) end,
+  exec  = function(f)
+    local a, b, c = env.frd(f.xs1), env.frd(f.xs2), env.frd(f.xs3)
+    env.fwr(f.xd, a * b - c)
+  end,
 }
 insn{
   name  = "fnmsub.s",
@@ -2028,7 +1655,10 @@ insn{
     rm   = {14,12},
     xd   = {11,7},
   },
-  exec  = function(f) ffma(f, true, false, true) end,
+  exec  = function(f)
+    local a, b, c = env.f32(env.frd(f.xs1)), env.f32(env.frd(f.xs2)), env.f32(env.frd(f.xs3))
+    env.fwr(f.xd, env.f32(-(a * b) + c))
+  end,
 }
 insn{
   name  = "fnmsub.d",
@@ -2041,7 +1671,10 @@ insn{
     rm   = {14,12},
     xd   = {11,7},
   },
-  exec  = function(f) ffma(f, true, false, false) end,
+  exec  = function(f)
+    local a, b, c = env.frd(f.xs1), env.frd(f.xs2), env.frd(f.xs3)
+    env.fwr(f.xd, -(a * b) + c)
+  end,
 }
 insn{
   name  = "fnmadd.s",
@@ -2054,7 +1687,10 @@ insn{
     rm   = {14,12},
     xd   = {11,7},
   },
-  exec  = function(f) ffma(f, true, true, true) end,
+  exec  = function(f)
+    local a, b, c = env.f32(env.frd(f.xs1)), env.f32(env.frd(f.xs2)), env.f32(env.frd(f.xs3))
+    env.fwr(f.xd, env.f32(-(a * b) - c))
+  end,
 }
 insn{
   name  = "fnmadd.d",
@@ -2067,135 +1703,8 @@ insn{
     rm   = {14,12},
     xd   = {11,7},
   },
-  exec  = function(f) ffma(f, true, true, false) end,
+  exec  = function(f)
+    local a, b, c = env.frd(f.xs1), env.frd(f.xs2), env.frd(f.xs3)
+    env.fwr(f.xd, -(a * b) - c)
+  end,
 }
-
--- ---------------------------------------------------------------------------
--- Decoder / step engine (self-contained)
--- ---------------------------------------------------------------------------
-local by16, by32 = {}, {}
-for i = 1, #insns do
-  local t = insns[i]
-  local len, match = t.len or 32, t.match
-  if len == 16 then
-    local key = bit_band(match, 3) * 8 + bit_band(bit_rshift(match, 13), 7)
-    by16[key] = by16[key] or {}
-    by16[key][#by16[key] + 1] = t
-  else
-    local key = bit_band(match, 0x7F)
-    by32[key] = by32[key] or {}
-    by32[key][#by32[key] + 1] = t
-  end
-end
-
-local function compile(vars)
-  local out = {}
-  if not vars then return out end
-  for name, spec in pairs(vars) do
-    local segs, extra
-    if type(spec[1]) == "table" then segs, extra = spec, spec
-    else segs, extra = { spec }, spec end
-    local list, total = {}, 0
-    for i = 1, #segs do
-      list[i] = segs[i]
-      total = total + (segs[i][1] - segs[i][2] + 1)
-    end
-    out[#out + 1] = { name = name, segs = list, width = total,
-      signed = extra.signed == true, shift = extra.shift, add = extra.add }
-  end
-  return out
-end
-for i = 1, #insns do
-  local t = insns[i]
-  t._fields = compile(t.vars)
-  t._f = {}
-end
-
-local function decode(ins, word)
-  local f = ins._f
-  local w = word % 0x100000000
-  local defs = ins._fields
-  for i = 1, #defs do
-    local d = defs[i]; local segs = d.segs
-    local v, n = 0, #segs
-    if n == 1 then
-      local s = segs[1]; local width = s[1] - s[2] + 1
-      v = bit_band(math.floor(w / (2 ^ s[2])), 2 ^ width - 1)
-    else
-      for j = 1, n do
-        local s = segs[j]; local width = s[1] - s[2] + 1
-        v = v * (2 ^ width) + bit_band(math.floor(w / (2 ^ s[2])), 2 ^ width - 1)
-      end
-    end
-    if d.signed then v = sext(v, d.width) end
-    if d.shift then v = bit_lshift(v, d.shift) end
-    if d.add then v = v + d.add end
-    f[d.name] = v
-  end
-  return f
-end
-
-function step()
-  local word, len = Mem:fetch(pc)
-  local list, w
-  if len == 2 then
-    w = bit_band(word, 0xFFFF)
-    list = by16[bit_band(w, 3) * 8 + bit_band(bit_rshift(w, 13), 7)]
-  else
-    w = word
-    list = by32[bit_band(word, 0x7F)]
-  end
-  if list then
-    for i = 1, #list do
-      local ins = list[i]
-      if bit_band(w, ins.mask) % 0x100000000 == ins.match then
-        ins.exec(decode(ins, w))
-        if not ins.jumps then set_pc(next_pc(len)) end
-        return
-      end
-    end
-  end
-  raise(2)
-end
-
-function isa_count() return #insns end
-function isa_has(name)
-  for i = 1, #insns do if insns[i].name == name then return true end end
-  return false
-end
-
-function disasm(word, lent)
-  local is16 = lent == 2 or lent == 16
-  if not lent then is16 = bit_band(word, 3) ~= 3 end
-  local list, w
-  if is16 then
-    w = bit_band(word, 0xFFFF)
-    list = by16[bit_band(w, 3) * 8 + bit_band(bit_rshift(w, 13), 7)]
-  else
-    w = word
-    list = by32[bit_band(word, 0x7F)]
-  end
-  if not list then return nil end
-  for i = 1, #list do
-    local ins = list[i]
-    if bit_band(w, ins.mask) % 0x100000000 == ins.match then
-      local f = decode(ins, w)
-      local defs = {}
-      for j = 1, #ins._fields do local d = ins._fields[j]; defs[d.name] = d end
-      local text = string.gsub(ins.asm, "%%(%a%w*)", function(spec)
-        local fpreg = spec:sub(1, 1) == "f"
-        local name = fpreg and spec:sub(2) or spec
-        local v = f[name]
-        if v == nil then return "?" end
-        if name:sub(1, 1) == "x" then return (fpreg and "f" or "x") .. tostring(v) end
-        if defs[name] and defs[name].signed then
-          local n = signed(v)
-          return tostring(math.floor(n))
-        end
-        return tostring(v)
-      end)
-      return text
-    end
-  end
-  return nil
-end

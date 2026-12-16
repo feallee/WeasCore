@@ -1,3 +1,5 @@
+// Copyright (C) weas.top team. All rights reserved.
+
 //! Chip-level integration tests (CH32V307VCT6).
 use weas_sim::encoding::{i_type, s_type, u_type, Program};
 use weas_sim::Machine;
