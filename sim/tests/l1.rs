@@ -2,14 +2,14 @@
 
 //! L1 指令正确性验证：RV32I + M + A + C + Zicsr 语义。
 //!
-//! 用 Rust 宿主驱动 kernel/rv32imac.lua，逐条真实执行机器码，检查寄存器、
+//! 用 Rust 宿主驱动 core/rv32imac.lua，逐条真实执行机器码，检查寄存器、
 //! 内存、PC 与 CSR。压缩指令一律用标准 RVC 编码（riscv-opcodes rv_c / ISA
 //! 手册），因此本套件同时校验内核译码表是否合规。
 
 use weas_sim::encoding::*;
 use weas_sim::machine::{Machine, CSR_MCAUSE, CSR_MEPC, CSR_MSCRATCH, CSR_MSTATUS, CSR_MTVEC};
 
-const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../kernel/rv32imac.lua");
+const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/rv32imac.lua");
 
 fn m() -> Machine {
     Machine::new(KERNEL).expect("load kernel")

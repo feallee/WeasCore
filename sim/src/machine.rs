@@ -1,6 +1,6 @@
 // Copyright (C) weas.top team. All rights reserved.
 
-//! Host-side architectural state + the bridge that embeds `kernel/rv32imac.lua`.
+//! Host-side architectural state + the bridge that embeds `core/rv32imac.lua`.
 //!
 //! The Lua kernel owns fetch / decode / execute. This module owns every bit of
 //! architectural state the kernel touches through host-injected globals:
@@ -967,14 +967,14 @@ impl Machine {
                     inner.borrow_mut().set_legacy(legacy);
                     // Kernels read `legacy` right after calling profile().
                     lua.globals().set("legacy", legacy)?;
-                    // The `env` helper object is installed by `require("common").isa{...}`,
-                    // which calls this profile primitive first and then builds `env`
-                    // for `xlen` (see `kernel/common.lua`).
+                    // The `core` helper object is installed by `require("core").isa{...}`,
+                    // which calls this profile primitive first and then builds `core`
+                    // for `xlen` (see `core/core.lua`).
                     Ok(())
                 })?,
             )?;
         }
-        // Register the shared ISA module so `require("common")` works inside
+        // Register the shared ISA module so `require("core")` works inside
         // the kernel script without touching the filesystem.
         crate::helpers::register(&lua)?;
         // tick(pc) — per-instruction host hook used by the batched `run`
@@ -1265,14 +1265,14 @@ impl Machine {
         g.set("Csr", csr_tbl)?;
 
         // The kernel script only declares its ISA and instruction table; the
-        // decode/step/disasm engine lives in the shared `common` module.  After
+        // decode/step/disasm engine lives in the shared `core` module.  After
         // the script registers its insns, ask the module to build the engine
         // and expose step/isa_count/isa_has/disasm as globals (what the host
         // loops and tooling consume).
         let src = std::fs::read_to_string(kernel_path.as_ref())
             .map_err(|e| mlua::Error::RuntimeError(format!("cannot read kernel: {e}")))?;
         lua.load(&src).exec()?;
-        lua.load(r#"require("common").install()"#).exec()?;
+        lua.load(r#"require("core").install()"#).exec()?;
 
         // The batched `run(n)` loop is host-provided; it drives the kernel's
         // step() and calls tick(pc) once per instruction.

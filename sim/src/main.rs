@@ -4,10 +4,10 @@
 //!
 //! Examples
 //!   weas-sim --board ch32v307_eval.lua               # board script owns chip/firmware/console
-//!   weas-sim --board vmlinux.lua                     # kernel/ELF/memory come from the board script
+//!   weas-sim --board vmlinux.lua                     # core/ELF/memory come from the board script
 //!   weas-sim --board <board_file_name>.lua [--elf PATH]
 //!   weas-sim --elf test.elf --max-steps 200000
-//!   weas-sim --kernel kernel/rv64imac.lua --elf vmlinux --mem-size 0x400000
+//!   weas-sim --kernel core/rv64imac.lua --elf vmlinux --mem-size 0x400000
 //!   weas-sim --bin prog.bin --bin-addr 0 --max-steps 10000 --dump
 //!   weas-sim --elf test.elf --tohost 0x80001000
 //!
@@ -70,14 +70,14 @@ fn resolve_board_path(asset: &str, base: &std::path::Path) -> Result<String, Str
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Accept `rv64imac`, `rv64imac.lua`, or `kernel/rv64imac.lua` in scripts.
+/// Accept `rv64imac`, `rv64imac.lua`, or `core/rv64imac.lua` in scripts.
 fn resolve_kernel_spec(spec: &str, base: &std::path::Path) -> Result<String, String> {
     let with_lua = if spec.ends_with(".lua") {
         spec.to_string()
     } else {
         format!("{spec}.lua")
     };
-    for candidate in [spec.to_string(), with_lua.clone(), format!("kernel/{with_lua}")] {
+    for candidate in [spec.to_string(), with_lua.clone(), format!("core/{with_lua}")] {
         if let Ok(path) = resolve_board_path(&candidate, base) {
             return Ok(path);
         }

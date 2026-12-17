@@ -1,19 +1,19 @@
 -- Copyright (C) weas.top team. All rights reserved.
 
 -- ============================================================================
--- Shared instruction-behaviour helpers / common ISA module
+-- Shared instruction-behaviour helpers / core ISA module
 --
 -- This Lua module is embedded at compile time (include_str!) and registered by
--- the host as `package.loaded.common`, so an ISA script obtains it with
--- `require("common")`.  Its `isa(t)` entry point declares the ISA configuration
+-- the host as `package.loaded.core`, so an ISA script obtains it with
+-- `require("core")`.  Its `isa(t)` entry point declares the ISA configuration
 -- (the old `profile{...}` call): it asks the host to apply the configuration
--- and installs the `env` helper object built for that xlen.
+-- and installs the `core` helper object built for that xlen.
 --
--- `env` wraps the host-provided standard objects (X / FR / Mem / Csr / pc /
+-- `core` wraps the host-provided standard objects (X / FR / Mem / Csr / pc /
 -- set_pc / raise / legacy) into the helpers instruction scripts call.  RV32 and
 -- RV64 have substantially different arithmetic (32-bit doubles vs FFI int64 +
 -- FP bit-casting), so each ISA keeps its own branch in `factory` below; they
--- share the same `env` contract and the same module.
+-- share the same `core` contract and the same module.
 -- ============================================================================
 
 local function factory(xlen)
@@ -342,22 +342,22 @@ local function factory(xlen)
       return fclassbits(w >= 0x80000000, BAND(RSHIFT(w, 23), 0xFF),
         BAND(w, 0x7FFFFF) ~= 0, 0xFF)
     end
-    -- Host-object proxies: instruction scripts reach these through env only.
-    local function env_getpc() return pc end
-    local function env_setpc(v) set_pc(v) end
-    local function env_raise(c) raise(c) end
-    local function env_mret() mret() end
-    local function env_wfi() wfi() end
-    local function env_mem_read(w, a) return Mem:read(w, a) end
-    local function env_mem_write(w, a, v) Mem:write(w, a, v) end
-    local function env_mem_write64(a, lo, hi) Mem:write64(a, lo, hi) end
-    local function env_mem_words64(a) return Mem:words64(a) end
+    -- Host-object proxies: instruction scripts reach these through core only.
+    local function core_getpc() return pc end
+    local function core_setpc(v) set_pc(v) end
+    local function core_raise(c) raise(c) end
+    local function core_mret() mret() end
+    local function core_wfi() wfi() end
+    local function core_mem_read(w, a) return Mem:read(w, a) end
+    local function core_mem_write(w, a, v) Mem:write(w, a, v) end
+    local function core_mem_write64(a, lo, hi) Mem:write64(a, lo, hi) end
+    local function core_mem_words64(a) return Mem:words64(a) end
 
     return {
-      getpc = env_getpc, setpc = env_setpc, raise = env_raise,
-      mret = env_mret, wfi = env_wfi, legacy = legacy,
-      mem_read = env_mem_read, mem_write = env_mem_write,
-      mem_write64 = env_mem_write64, mem_words64 = env_mem_words64,
+      getpc = core_getpc, setpc = core_setpc, raise = core_raise,
+      mret = core_mret, wfi = core_wfi, legacy = legacy,
+      mem_read = core_mem_read, mem_write = core_mem_write,
+      mem_write64 = core_mem_write64, mem_words64 = core_mem_words64,
       B = B, M32 = M32,
       bit_band = bit_band, bit_bor = bit_bor, bit_bxor = bit_bxor, bit_bnot = bit_bnot,
       bit_lshift = bit_lshift, bit_rshift = bit_rshift,
@@ -498,23 +498,23 @@ local function factory(xlen)
       lr_addr = nil
     end
 
-    -- Host-object proxies: instruction scripts reach these through env only.
-    local function env_getpc() return pc end
-    local function env_setpc(v) set_pc(v) end
-    local function env_raise(c) raise(c) end
-    local function env_mret() mret() end
-    local function env_wfi() wfi() end
-    local function env_csr_read(n) return Csr:read(n) end
-    local function env_csr_write(n, v) Csr:write(n, v) end
-    local function env_mem_read(w, a) return Mem:read(w, a) end
-    local function env_mem_write(w, a, v) Mem:write(w, a, v) end
+    -- Host-object proxies: instruction scripts reach these through core only.
+    local function core_getpc() return pc end
+    local function core_setpc(v) set_pc(v) end
+    local function core_raise(c) raise(c) end
+    local function core_mret() mret() end
+    local function core_wfi() wfi() end
+    local function core_csr_read(n) return Csr:read(n) end
+    local function core_csr_write(n, v) Csr:write(n, v) end
+    local function core_mem_read(w, a) return Mem:read(w, a) end
+    local function core_mem_write(w, a, v) Mem:write(w, a, v) end
 
     return {
       ub = ub, band = band, bor = bor, bxor = bxor, bnot = bnot,
-      getpc = env_getpc, setpc = env_setpc, raise = env_raise,
-      mret = env_mret, wfi = env_wfi, legacy = legacy,
-      csr_read = env_csr_read, csr_write = env_csr_write,
-      mem_read = env_mem_read, mem_write = env_mem_write,
+      getpc = core_getpc, setpc = core_setpc, raise = core_raise,
+      mret = core_mret, wfi = core_wfi, legacy = legacy,
+      csr_read = core_csr_read, csr_write = core_csr_write,
+      mem_read = core_mem_read, mem_write = core_mem_write,
       lshift = lshift, rshift = rshift,
       BAND = BAND, BOR = BOR, BXOR = BXOR, BNOT = BNOT,
       LSHIFT = LSHIFT, RSHIFT = RSHIFT,
@@ -538,12 +538,12 @@ end
 -- RV32 and RV64 keep separate engine bodies because their number semantics
 -- (unsigned doubles vs FFI int64) require different bit operations.
 -- ============================================================================
-local state = nil  -- set by isa(): { xlen, env, insns, seen_name, seen_enc }
+local state = nil  -- set by isa(): { xlen, core, insns, seen_name, seen_enc }
 
 local function new_insn(st)
   if st.xlen == 64 then
     return function(t)
-    local insns, seen_name, seen_enc, env = st.insns, st.seen_name, st.seen_enc, st.env
+    local insns, seen_name, seen_enc, core = st.insns, st.seen_name, st.seen_enc, st.core
   local name = t.name
   assert(type(name) == "string" and name ~= "", "insn: missing name")
   assert(not seen_name[name], "duplicate insn name: " .. name)
@@ -555,7 +555,7 @@ local function new_insn(st)
   assert(t.match and t.mask, name .. ": missing match/mask")
   assert(t.match >= 0 and t.match <= hi_mask, name .. ": match out of range")
   assert(t.mask >= 0 and t.mask <= hi_mask, name .. ": mask out of range")
-  assert(env.bit_band(t.match, env.bit_bnot(t.mask)) % 0x100000000 == 0,
+  assert(core.bit_band(t.match, core.bit_bnot(t.mask)) % 0x100000000 == 0,
     name .. ": match has bits outside mask")
   local enc_key = tostring(len) .. ":" .. string.format("%X/%X", t.match, t.mask)
   assert(not seen_enc[enc_key], "duplicate encoding: " .. name)
@@ -575,7 +575,7 @@ local function new_insn(st)
 end
   else
     return function(t)
-    local insns, seen_name, seen_enc, env = st.insns, st.seen_name, st.seen_enc, st.env
+    local insns, seen_name, seen_enc, core = st.insns, st.seen_name, st.seen_enc, st.core
   local name = t.name
   assert(type(name) == "string" and name ~= "", "insn: missing name")
   assert(not seen_name[name], "duplicate insn name: " .. name)
@@ -585,9 +585,9 @@ end
   assert(len == 16 or len == 32, name .. ": len must be 16 or 32")
   local hi_mask = 2 ^ len - 1
   assert(t.match and t.mask, name .. ": missing match/mask")
-  assert(env.band(t.match, hi_mask) == t.match, name .. ": match out of range")
-  assert(env.band(t.mask, hi_mask) == t.mask, name .. ": mask out of range")
-  assert(env.band(env.band(t.match, env.bnot(t.mask)), hi_mask) == 0,
+  assert(core.band(t.match, hi_mask) == t.match, name .. ": match out of range")
+  assert(core.band(t.mask, hi_mask) == t.mask, name .. ": mask out of range")
+  assert(core.band(core.band(t.match, core.bnot(t.mask)), hi_mask) == 0,
     name .. ": match has bits outside mask")
   local enc_key = tostring(len) .. ":" .. string.format("%X/%X", t.match, t.mask)
   assert(not seen_enc[enc_key], "duplicate encoding: " .. name)
@@ -608,17 +608,17 @@ end
   end
 end
 
-local function build_engine32(insns, env)
+local function build_engine32(insns, core)
   local by16, by32 = {}, {}
 for i = 1, #insns do
   local t = insns[i]
   local len, match = t.len or 32, t.match
   if len == 16 then
-    local key = env.band(match, 3) * 8 + env.band(env.rshift(match, 13), 7)
+    local key = core.band(match, 3) * 8 + core.band(core.rshift(match, 13), 7)
     by16[key] = by16[key] or {}
     by16[key][#by16[key] + 1] = t
   else
-    local key = env.band(match, 0x7F)
+    local key = core.band(match, 0x7F)
     by32[key] = by32[key] or {}
     by32[key][#by32[key] + 1] = t
   end
@@ -659,16 +659,16 @@ local function decode(ins, word)
     local v, n = 0, #segs
     if n == 1 then
       local s = segs[1]
-      v = env.band(env.rshift(w, s[2]), env.lshift(1, s[1] - s[2] + 1) - 1)
+      v = core.band(core.rshift(w, s[2]), core.lshift(1, s[1] - s[2] + 1) - 1)
     else
       for j = 1, n do
         local s = segs[j]
         local width = s[1] - s[2] + 1
-        v = env.bor(env.lshift(v, width), env.band(env.rshift(w, s[2]), env.lshift(1, width) - 1))
+        v = core.bor(core.lshift(v, width), core.band(core.rshift(w, s[2]), core.lshift(1, width) - 1))
       end
     end
-    if d.signed then v = env.sext(v, d.width) end
-    if d.shift then v = env.lshift(v, d.shift) end
+    if d.signed then v = core.sext(v, d.width) end
+    if d.shift then v = core.lshift(v, d.shift) end
     if d.add then v = v + d.add end
     f[d.name] = v
   end
@@ -679,18 +679,18 @@ local function step()
   local word, len = Mem:fetch(pc)
   local list, w
   if len == 2 then
-    w = env.band(word, 0xFFFF)
-    list = by16[env.band(w, 3) * 8 + env.band(env.rshift(w, 13), 7)]
+    w = core.band(word, 0xFFFF)
+    list = by16[core.band(w, 3) * 8 + core.band(core.rshift(w, 13), 7)]
   else
     w = word
-    list = by32[env.band(word, 0x7F)]
+    list = by32[core.band(word, 0x7F)]
   end
   if list then
     for i = 1, #list do
       local ins = list[i]
-      if env.band(w, ins.mask) == ins.match then
+      if core.band(w, ins.mask) == ins.match then
         ins.exec(decode(ins, w))
-        if not ins.jumps then set_pc(env.band(pc + len, env.MASK)) end
+        if not ins.jumps then set_pc(core.band(pc + len, core.MASK)) end
         return
       end
     end
@@ -706,19 +706,19 @@ end
 
 local function disasm(word, lent)
   local is16 = lent == 2 or lent == 16
-  if not lent then is16 = env.band(word, 3) ~= 3 end
+  if not lent then is16 = core.band(word, 3) ~= 3 end
   local list, w
   if is16 then
-    w = env.band(word, 0xFFFF)
-    list = by16[env.band(w, 3) * 8 + env.band(env.rshift(w, 13), 7)]
+    w = core.band(word, 0xFFFF)
+    list = by16[core.band(w, 3) * 8 + core.band(core.rshift(w, 13), 7)]
   else
     w = word
-    list = by32[env.band(word, 0x7F)]
+    list = by32[core.band(word, 0x7F)]
   end
   if not list then return nil end
   for i = 1, #list do
     local ins = list[i]
-    if env.band(w, ins.mask) == ins.match then
+    if core.band(w, ins.mask) == ins.match then
       local f = decode(ins, w)
       local defs = {}
       for j = 1, #ins._fields do local d = ins._fields[j]; defs[d.name] = d end
@@ -728,7 +728,7 @@ local function disasm(word, lent)
         local v = f[name]
         if v == nil then return "?" end
         if name:sub(1, 1) == "x" then return (fpreg and "f" or "x") .. tostring(v) end
-        if defs[name] and defs[name].signed then return tostring(env.signed(v)) end
+        if defs[name] and defs[name].signed then return tostring(core.signed(v)) end
         return tostring(v)
       end)
       return text
@@ -739,17 +739,17 @@ end
   return step, isa_count, isa_has, disasm
 end
 
-local function build_engine64(insns, env)
+local function build_engine64(insns, core)
   local by16, by32 = {}, {}
 for i = 1, #insns do
   local t = insns[i]
   local len, match = t.len or 32, t.match
   if len == 16 then
-    local key = env.bit_band(match, 3) * 8 + env.bit_band(env.bit_rshift(match, 13), 7)
+    local key = core.bit_band(match, 3) * 8 + core.bit_band(core.bit_rshift(match, 13), 7)
     by16[key] = by16[key] or {}
     by16[key][#by16[key] + 1] = t
   else
-    local key = env.bit_band(match, 0x7F)
+    local key = core.bit_band(match, 0x7F)
     by32[key] = by32[key] or {}
     by32[key][#by32[key] + 1] = t
   end
@@ -787,15 +787,15 @@ local function decode(ins, word)
     local v, n = 0, #segs
     if n == 1 then
       local s = segs[1]; local width = s[1] - s[2] + 1
-      v = env.bit_band(math.floor(w / (2 ^ s[2])), 2 ^ width - 1)
+      v = core.bit_band(math.floor(w / (2 ^ s[2])), 2 ^ width - 1)
     else
       for j = 1, n do
         local s = segs[j]; local width = s[1] - s[2] + 1
-        v = v * (2 ^ width) + env.bit_band(math.floor(w / (2 ^ s[2])), 2 ^ width - 1)
+        v = v * (2 ^ width) + core.bit_band(math.floor(w / (2 ^ s[2])), 2 ^ width - 1)
       end
     end
-    if d.signed then v = env.sext(v, d.width) end
-    if d.shift then v = env.bit_lshift(v, d.shift) end
+    if d.signed then v = core.sext(v, d.width) end
+    if d.shift then v = core.bit_lshift(v, d.shift) end
     if d.add then v = v + d.add end
     f[d.name] = v
   end
@@ -806,18 +806,18 @@ local function step()
   local word, len = Mem:fetch(pc)
   local list, w
   if len == 2 then
-    w = env.bit_band(word, 0xFFFF)
-    list = by16[env.bit_band(w, 3) * 8 + env.bit_band(env.bit_rshift(w, 13), 7)]
+    w = core.bit_band(word, 0xFFFF)
+    list = by16[core.bit_band(w, 3) * 8 + core.bit_band(core.bit_rshift(w, 13), 7)]
   else
     w = word
-    list = by32[env.bit_band(word, 0x7F)]
+    list = by32[core.bit_band(word, 0x7F)]
   end
   if list then
     for i = 1, #list do
       local ins = list[i]
-      if env.bit_band(w, ins.mask) % 0x100000000 == ins.match then
+      if core.bit_band(w, ins.mask) % 0x100000000 == ins.match then
         ins.exec(decode(ins, w))
-        if not ins.jumps then set_pc(env.next_pc(len)) end
+        if not ins.jumps then set_pc(core.next_pc(len)) end
         return
       end
     end
@@ -833,19 +833,19 @@ end
 
 local function disasm(word, lent)
   local is16 = lent == 2 or lent == 16
-  if not lent then is16 = env.bit_band(word, 3) ~= 3 end
+  if not lent then is16 = core.bit_band(word, 3) ~= 3 end
   local list, w
   if is16 then
-    w = env.bit_band(word, 0xFFFF)
-    list = by16[env.bit_band(w, 3) * 8 + env.bit_band(env.bit_rshift(w, 13), 7)]
+    w = core.bit_band(word, 0xFFFF)
+    list = by16[core.bit_band(w, 3) * 8 + core.bit_band(core.bit_rshift(w, 13), 7)]
   else
     w = word
-    list = by32[env.bit_band(word, 0x7F)]
+    list = by32[core.bit_band(word, 0x7F)]
   end
   if not list then return nil end
   for i = 1, #list do
     local ins = list[i]
-    if env.bit_band(w, ins.mask) % 0x100000000 == ins.match then
+    if core.bit_band(w, ins.mask) % 0x100000000 == ins.match then
       local f = decode(ins, w)
       local defs = {}
       for j = 1, #ins._fields do local d = ins._fields[j]; defs[d.name] = d end
@@ -856,7 +856,7 @@ local function disasm(word, lent)
         if v == nil then return "?" end
         if name:sub(1, 1) == "x" then return (fpreg and "f" or "x") .. tostring(v) end
         if defs[name] and defs[name].signed then
-          local n = env.signed(v)
+          local n = core.signed(v)
           return tostring(math.floor(n))
         end
         return tostring(v)
@@ -873,9 +873,9 @@ local M = {}
 
 function M.isa(t)
   profile(t)
-  local env = factory(t.xlen)
-  _G.env = env
-  state = { xlen = t.xlen, env = env, insns = {}, seen_name = {}, seen_enc = {} }
+  local core = factory(t.xlen)
+  _G.core = core
+  state = { xlen = t.xlen, core = core, insns = {}, seen_name = {}, seen_enc = {} }
   _G.insn = new_insn(state)
   return M
 end
@@ -883,9 +883,9 @@ end
 function M.install()
   local step, isa_count, isa_has, disasm
   if state.xlen == 64 then
-    step, isa_count, isa_has, disasm = build_engine64(state.insns, state.env)
+    step, isa_count, isa_has, disasm = build_engine64(state.insns, state.core)
   else
-    step, isa_count, isa_has, disasm = build_engine32(state.insns, state.env)
+    step, isa_count, isa_has, disasm = build_engine32(state.insns, state.core)
   end
   _G.step = step
   _G.isa_count = isa_count

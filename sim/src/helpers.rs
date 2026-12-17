@@ -1,18 +1,18 @@
 // Copyright (C) weas.top team. All rights reserved.
 
-//! Shared instruction-behaviour helpers, provided by `kernel/common.lua`.
+//! Shared instruction-behaviour helpers, provided by `core/core.lua`.
 //!
 //! The kernel scripts own the instruction table, the `exec` behaviour functions
 //! and the fetch/decode/step engine, but they no longer define the arithmetic /
 //! bit-twiddling helpers those behaviours call.  Those helpers live in one
-//! shared Lua module, `kernel/common.lua`, committed alongside the kernels so
+//! shared Lua module, `core/core.lua`, committed alongside the kernels so
 //! it is visible and editable.
 //!
 //! The module is embedded at compile time with `include_str!` and registered as
-//! `package.loaded.common`, so an ISA script obtains it with
-//! `require("common")`.  Its `isa(t)` entry point replaces the old bare
+//! `package.loaded.core`, so an ISA script obtains it with
+//! `require("core")`.  Its `isa(t)` entry point replaces the old bare
 //! `profile{...}` call: it asks the host to apply xlen/ABI, then installs the
-//! `env` helper object built for that ISA.  Registering via `package.loaded`
+//! `core` helper object built for that ISA.  Registering via `package.loaded`
 //! (rather than reading from disk) keeps the CLI self-contained and independent
 //! of the working directory.
 //!
@@ -22,15 +22,15 @@
 
 use mlua::{Lua, Result as LuaResult, Table};
 
-/// Shared ISA/common module; registered so `require("common")` resolves to it.
-const COMMON: &str = include_str!("../../kernel/common.lua");
+/// Shared ISA core module; registered so `require("core")` resolves to it.
+const CORE: &str = include_str!("../../core/core.lua");
 
-/// Evaluate `common.lua` once and register it as `package.loaded.common` so
-/// ISA scripts can `require("common").isa{...}` without any filesystem access.
+/// Evaluate `core.lua` once and register it as `package.loaded.core` so
+/// ISA scripts can `require("core").isa{...}` without any filesystem access.
 pub fn register(lua: &Lua) -> LuaResult<()> {
-    let module: Table = lua.load(COMMON).eval()?;
+    let module: Table = lua.load(CORE).eval()?;
     let package: Table = lua.globals().get("package")?;
     let loaded: Table = package.get("loaded")?;
-    loaded.set("common", module)?;
+    loaded.set("core", module)?;
     Ok(())
 }

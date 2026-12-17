@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 
 use weas_sim::encoding::{i_type, j_type, s_type, u_type};
 
-const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../kernel/rv32imac.lua");
+const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/rv32imac.lua");
 
 fn write_bin(name: &str, words: &[u32]) -> PathBuf {
     let path = std::env::temp_dir().join(name);

@@ -1,22 +1,22 @@
 # 内核 Lua 脚本
 
-**一个 ISA 文件 = ISA 声明 + 纯指令表**（`rv32imac.lua` / `rv64imac.lua`）：只有一次 `isa{...}` 和一串 `insn{...}` 块。其余全部在**一份**公用 Lua 模块 `kernel/common.lua` 里：辅助函数对象 `env`、`insn` 校验器、以及整套取指/译码/步进/反汇编引擎。脚本用 `require("common")` 加载它；`isa{...}` 声明配置并装配 `env`，宿主在脚本执行后调用 `common.install()` 由指令表构建引擎并暴露 `step` 等全局函数（见 `sim/src/helpers.rs` / `machine.rs`）。指令脚本自身只写指令表，通过 `env.rd` / `env.wr` / `env.band` / `env.BADD` 等调用辅助函数。
+**一个 ISA 文件 = ISA 声明 + 纯指令表**（`rv32imac.lua` / `rv64imac.lua`）：只有一次 `isa{...}` 和一串 `insn{...}` 块。其余全部在**一份**公用 Lua 模块 `core/core.lua` 里：辅助函数对象 `core`、`insn` 校验器、以及整套取指/译码/步进/反汇编引擎。脚本用 `require("core")` 加载它；`isa{...}` 声明配置并装配 `core`，宿主在脚本执行后调用 `core.install()` 由指令表构建引擎并暴露 `step` 等全局函数（见 `sim/src/helpers.rs` / `machine.rs`）。指令脚本自身只写指令表，通过 `core.rd` / `core.wr` / `core.band` / `core.BADD` 等调用辅助函数。
 
 ```lua
 -- ISA 文件全部内容：
-require("common").isa{ ... }   -- 声明 ISA 配置（装配 env、提供全局 insn）
+require("core").isa{ ... }   -- 声明 ISA 配置（装配 core、提供全局 insn）
 insn{ name = "add", ... }      -- 纯指令表（其余引擎行为都不在此文件）
 insn{ ... }
 ```
 
-`step()` / `isa_count()` / `disasm()` 由 `common.install()` 构建成全局函数，取指、判长、译码、执行、PC 推进全在 Lua 内完成。**指令脚本不直接访问宿主注入的寄存器/PC/CSR/内存等对象，一律通过 `env` 代理调用**（见 §2）；宿主对象只在 `common.lua` 内部使用、对指令脚本不可见。
+`step()` / `isa_count()` / `disasm()` 由 `core.install()` 构建成全局函数，取指、判长、译码、执行、PC 推进全在 Lua 内完成。**指令脚本不直接访问宿主注入的寄存器/PC/CSR/内存等对象，一律通过 `core` 代理调用**（见 §2）；宿主对象只在 `core.lua` 内部使用、对指令脚本不可见。
 
 ## 1. isa（内核"是什么"）
 
-每个内核文件用一次 `require("common").isa{...}` 声明配置；`common.isa` 调用宿主的 `profile(t)` 设置位宽与旧版 ABI（并暴露 `legacy`），再按 xlen 装配 `env` 对象：
+每个内核文件用一次 `require("core").isa{...}` 声明配置；`core.isa` 调用宿主的 `profile(t)` 设置位宽与旧版 ABI（并暴露 `legacy`），再按 xlen 装配 `core` 对象：
 
 ```lua
-require("common").isa{
+require("core").isa{
   name       = "rv32imac",
   xlen       = 32,                    -- 32 | 64（唯一来源）
   nreg       = 32,                    -- 16 (RV32E) | 32
@@ -37,53 +37,53 @@ require("common").isa{
 | `extensions` | 声明实现的指令集（用于校验，缺实现即报错） |
 | `csr` | 标准 CSR 集；**自定义 CSR 由芯片层注入** |
 
-## 2. `env` 对象（指令脚本唯一接口）
+## 2. `core` 对象（指令脚本唯一接口）
 
-指令脚本**只通过 `env` 访问一切架构状态与动作**，不直接引用宿主注入的 `X` / `FR` / `pc` / `Mem` / `Csr` 等对象，也不直接调用 `set_pc` / `raise` / `mret` / `wfi`。这些宿主对象/全局只在 `common.lua` 内部使用，对指令脚本不可见。
+指令脚本**只通过 `core` 访问一切架构状态与动作**，不直接引用宿主注入的 `X` / `FR` / `pc` / `Mem` / `Csr` 等对象，也不直接调用 `set_pc` / `raise` / `mret` / `wfi`。这些宿主对象/全局只在 `core.lua` 内部使用，对指令脚本不可见。
 
-| `env` 成员 | 说明 |
+| `core` 成员 | 说明 |
 |---|---|
-| `env.rd(i)` / `env.wr(i, v)` / `env.frd(i)` / `env.fwr(i, v)` | 整数 / 浮点寄存器读写（x0 保护在 `wr` 内） |
-| `env.getpc()` / `env.setpc(v)` | 读 / 写 PC（`getpc` 供相对寻址，`setpc` 是写 PC 唯一出口） |
-| `env.mem_read(w, a)` / `env.mem_write(w, a, v)` / `env.mem_write64(a, lo, hi)` / `env.mem_words64(a)` | 内存访问代理；小端；故障由底层 `Mem` 抛 trap |
-| `env.csr_read(n)` / `env.csr_write(n, lo[, hi])` | CSR 访问代理（含权限检查） |
-| `env.raise(cause)` / `env.mret()` / `env.wfi()` | 抛异常 / 特权切换 / 空闲提示 |
-| `env.legacy` | 旧版 ABI 标志（由宿主按 `abi` 设置）；helper 与指令据此选择 32/64 位语义 |
-| `env.band` / `env.BAND` / `env.mul*` / `env.BADD` / `env.sext` … | 算术 / 位运算辅助函数（见 §2.1） |
-| `require("common")` | 加载公用模块 `kernel/common.lua`（宿主编译期嵌入并注册到 `package.loaded`，不读文件） |
-| `require("common").isa(t)` | 声明内核配置，替代旧的 `profile{...}`；内部调用宿主 `profile(t)` 设置 xlen/ABI、装配 `env`，并安装全局 `insn` 构造器 |
-| `require("common").install()` | 宿主在 ISA 脚本执行后调用；按指令表构建译码索引与字段表，暴露 `step`/`isa_count`/`isa_has`/`disasm` 全局 |
+| `core.rd(i)` / `core.wr(i, v)` / `core.frd(i)` / `core.fwr(i, v)` | 整数 / 浮点寄存器读写（x0 保护在 `wr` 内） |
+| `core.getpc()` / `core.setpc(v)` | 读 / 写 PC（`getpc` 供相对寻址，`setpc` 是写 PC 唯一出口） |
+| `core.mem_read(w, a)` / `core.mem_write(w, a, v)` / `core.mem_write64(a, lo, hi)` / `core.mem_words64(a)` | 内存访问代理；小端；故障由底层 `Mem` 抛 trap |
+| `core.csr_read(n)` / `core.csr_write(n, lo[, hi])` | CSR 访问代理（含权限检查） |
+| `core.raise(cause)` / `core.mret()` / `core.wfi()` | 抛异常 / 特权切换 / 空闲提示 |
+| `core.legacy` | 旧版 ABI 标志（由宿主按 `abi` 设置）；helper 与指令据此选择 32/64 位语义 |
+| `core.band` / `core.BAND` / `core.mul*` / `core.BADD` / `core.sext` … | 算术 / 位运算辅助函数（见 §2.1） |
+| `require("core")` | 加载公用模块 `core/core.lua`（宿主编译期嵌入并注册到 `package.loaded`，不读文件） |
+| `require("core").isa(t)` | 声明内核配置，替代旧的 `profile{...}`；内部调用宿主 `profile(t)` 设置 xlen/ABI、装配 `core`，并安装全局 `insn` 构造器 |
+| `require("core").install()` | 宿主在 ISA 脚本执行后调用；按指令表构建译码索引与字段表，暴露 `step`/`isa_count`/`isa_has`/`disasm` 全局 |
 | `insn{...}` | 全局构造器（由 `isa` 安装）；在指令表里逐条注册指令并做加载期校验， ISA 脚本只写这些块 |
-| `profile(t)` | 宿主底层原语（由 `common.isa` 调用）；脚本不直接调用 |
+| `profile(t)` | 宿主底层原语（由 `core.isa` 调用）；脚本不直接调用 |
 | `run(n)` | 由宿主注入的批量循环，内部驱动 `step()` 并调用 `tick(pc)` |
 
-### 2.1 辅助函数对象 `env`
+### 2.1 辅助函数对象 `core`
 
-`require("common").isa{...}` 被调用时，公用模块先调用宿主 `profile(t)` 应用 xlen/ABI，再按 xlen 装配 RV32 或 RV64 的 `env` 对象装到全局，并安装全局 `insn` 构造器。脚本执行完后宿主调用 `common.install()`，由同一模块按 xlen 构建译码索引与引擎并暴露 `step` 等全局。`common.lua` 编译期通过 `include_str!` 嵌入宿主并注册到 `package.loaded.common`（见 `sim/src/helpers.rs`），运行时不读文件，CLI 不依赖工作目录；源码作为独立 `.lua` 文件提交，可见、可改。模块内 RV32/RV64 各占一个分支（位宽算术差异大），共用同一份文件和 `env` 契约。指令脚本里**只通过 `env` 调用、不定义**这些辅助函数：
+`require("core").isa{...}` 被调用时，公用模块先调用宿主 `profile(t)` 应用 xlen/ABI，再按 xlen 装配 RV32 或 RV64 的 `core` 对象装到全局，并安装全局 `insn` 构造器。脚本执行完后宿主调用 `core.install()`，由同一模块按 xlen 构建译码索引与引擎并暴露 `step` 等全局。`core.lua` 编译期通过 `include_str!` 嵌入宿主并注册到 `package.loaded.core`（见 `sim/src/helpers.rs`），运行时不读文件，CLI 不依赖工作目录；源码作为独立 `.lua` 文件提交，可见、可改。模块内 RV32/RV64 各占一个分支（位宽算术差异大），共用同一份文件和 `core` 契约。指令脚本里**只通过 `core` 调用、不定义**这些辅助函数：
 
 ```lua
-env.rd(i)            -- 读整数寄存器（x0 恒零）
-env.wr(i, v)         -- 写整数寄存器
-env.band(a, b)       -- 位与；大写别名 env.BAND / env.BOR / env.BXOR / env.BNOT / env.LSHIFT / env.RSHIFT
-env.MASK             -- 常量（另见 env.SIGN / env.B / env.M32 / env.bits …）
+core.rd(i)            -- 读整数寄存器（x0 恒零）
+core.wr(i, v)         -- 写整数寄存器
+core.band(a, b)       -- 位与；大写别名 core.BAND / core.BOR / core.BXOR / core.BNOT / core.LSHIFT / core.RSHIFT
+core.MASK             -- 常量（另见 core.SIGN / core.B / core.M32 / core.bits …）
 ```
 
 成员都是**无 `self` 的 Lua 函数**，用点号访问（不同于 `Mem:read` 那种带 `self` 的 Rust 方法）。按类别：
 
-| 类别 | `env` 的成员 |
+| 类别 | `core` 的成员 |
 |---|---|
 | 位运算 | `band`/`bor`/`bxor`/`bnot`/`lshift`/`rshift` 及大写别名 `BAND`/`BOR`/`BXOR`/`BNOT`/`LSHIFT`/`RSHIFT`、常量 `MASK`/`SIGN`（RV32）；`bit_band`/`bit_bor`/`bit_bxor`/`bit_bnot`/`bit_lshift`/`bit_rshift`（RV64 引擎用） |
 | 寄存器/CSR/访存 | `rd`/`wr`/`frd`/`fwr`；`csr_read`/`csr_write`/`store_mem`；`getpc`/`setpc`；`mem_read`/`mem_write`/`mem_write64`/`mem_words64` |
 | 算术 | `sext`/`signed`/`sra`/`ult`/`mul32`/`mulhu`/`mulh`/`mulhsu`/`idiv*`/`irem*`（RV32）；`pack`/`words`/`lohi`/`BADD`/`BSUB`/`mul`/`mul128`/`SLT`/`ULT`/`SRA`/`SEXT`（RV64） |
 | PC/分支 | `br`/`link_value`/`auipc_value`/`jal_target`/`jalr_target`/`next_pc` |
-| 原子 | `amo`/`lr`/`sc`（保留集随 `env` 的闭包持有） |
+| 原子 | `amo`/`lr`/`sc`（保留集随 `core` 的闭包持有） |
 | 浮点（RV64） | `f2bits`/`bits2f`/`d2bits`/`bits2d`/`f32`/`fsign`/`rne`/`cvt_*`/`fclass*`/`fmvx*`/`fmv*x` |
 
-`env` 内部封装了对 `X`/`FR`/`Mem`/`Csr`/`pc`/`set_pc`/`raise`/`mret`/`wfi`/`legacy` 这些宿主对象/全局的访问，指令脚本**不直接引用它们**，一切经 `env`。因此算术语义与宿主访问的修正都集中在公用封装脚本 `kernel/common.lua` 一处，指令脚本只负责调度指令行为。
+`core` 内部封装了对 `X`/`FR`/`Mem`/`Csr`/`pc`/`set_pc`/`raise`/`mret`/`wfi`/`legacy` 这些宿主对象/全局的访问，指令脚本**不直接引用它们**，一切经 `core`。因此算术语义与宿主访问的修正都集中在公用封装脚本 `core/core.lua` 一处，指令脚本只负责调度指令行为。
 
 ## 3. 指令定义
 
-ISA 文件本质就是一串 `insn{...}` 调用（构造器由 `isa` 安装，校验器在 `common.lua`）。每条指令自包含编码 + 字段 + 行为，无外部编码表：
+ISA 文件本质就是一串 `insn{...}` 调用（构造器由 `isa` 安装，校验器在 `core.lua`）。每条指令自包含编码 + 字段 + 行为，无外部编码表：
 
 ```lua
 insn{ name, asm, match, mask, len?, vars, exec }
@@ -93,10 +93,10 @@ insn{ name, asm, match, mask, len?, vars, exec }
 insn{ name = "add", asm = "add %xd, %xs1, %xs2",
   match = 0x00000033, mask = 0xFE00707F,
   vars = { xs2 = {24,20}, xs1 = {19,15}, xd = {11,7} },
-  exec = function(f) env.wr(f.xd, env.rd(f.xs1) + env.rd(f.xs2)) end }
+  exec = function(f) core.wr(f.xd, core.rd(f.xs1) + core.rd(f.xs2)) end }
 ```
 
-> **exec 写法约定**：指令脚本面向用户、用于学习，`exec` 要能一眼看出指令语义。**不要用模式参数/编码字段把多条指令打包进一个 helper**——例如旧的 `ffma(f, false, true, true)` 看不出是 `fmsub.s`，`fsgn`/`fcmp` 靠 `f.rm` 在内部区分 fsgnj/fsgnjn/fsgnjx、feq/flt/fle（而这些分支多数是死代码，因为指令 `match` 已固定 `rm`）。这类指令现已在 `exec` 里直接写表达式（如 `env.fwr(f.xd, env.f32(a * b - c))`、`env.wr(f.xd, a <= b and 1 or 0)`）。`env.rd`/`env.wr`/`env.BAND`/`env.f32`/`env.fsign` 等是位宽正确性与符号判断的基础操作，保留函数调用；像 `amo(f, width, op)` 这样带语义参数的复用仍可接受。
+> **exec 写法约定**：指令脚本面向用户、用于学习，`exec` 要能一眼看出指令语义。**不要用模式参数/编码字段把多条指令打包进一个 helper**——例如旧的 `ffma(f, false, true, true)` 看不出是 `fmsub.s`，`fsgn`/`fcmp` 靠 `f.rm` 在内部区分 fsgnj/fsgnjn/fsgnjx、feq/flt/fle（而这些分支多数是死代码，因为指令 `match` 已固定 `rm`）。这类指令现已在 `exec` 里直接写表达式（如 `core.fwr(f.xd, core.f32(a * b - c))`、`core.wr(f.xd, a <= b and 1 or 0)`）。`core.rd`/`core.wr`/`core.BAND`/`core.f32`/`core.fsign` 等是位宽正确性与符号判断的基础操作，保留函数调用；像 `amo(f, width, op)` 这样带语义参数的复用仍可接受。
 
 | 字段 | 说明 |
 |---|---|
@@ -152,7 +152,7 @@ insn{
 
 - 单 hart 下 read-modify-write 天然原子，直接用 `Mem:read/write`
 - `lr.w` 记录保留地址，`sc.w` 命中才写入（成功返回 0，失败返回 1）；任何 `amo` 写会使保留失效
-- 多 hart 场景需宿主提供真正原子的 `Mem:amo`，届时替换 `env.amo` 内部即可
+- 多 hart 场景需宿主提供真正原子的 `Mem:amo`，届时替换 `core.amo` 内部即可
 - 编码经严格位域定义逐条核对
 
 #### F/D 扩展（44 条，仅 RV64 内核）
@@ -166,7 +166,7 @@ insn{
 
 ### 加载期自动校验
 
-ISA 脚本加载、每条 `insn{...}` 执行时由 `common.lua` 的校验器逐条检查，任何失败立即中止（拒绝启动）：
+ISA 脚本加载、每条 `insn{...}` 执行时由 `core.lua` 的校验器逐条检查，任何失败立即中止（拒绝启动）：
 
 | 校验 | 捕获的错误 |
 |---|---|
@@ -200,7 +200,7 @@ ISA 脚本加载、每条 `insn{...}` 执行时由 `common.lua` 的校验器逐�
 
 运行时该组内线性匹配（同组最多几条），未命中抛 `raise(2)`。
 
-### 取指与 PC（在 common 引擎内）
+### 取指与 PC（在 core 引擎内）
 
 宿主**不取指、不判断长度、不推进 PC**，只需循环：
 
@@ -218,12 +218,12 @@ while running { step(); }
 
 ## 4. 契约
 
-1. **不持有状态**——`X`/`pc`/`CSR`/内存全在宿主，保证快照与回放；指令脚本只经 `env` 代理访问，不直接引用宿主对象。
-2. **取指与 PC 完全由 Lua 引擎维护**——ISA 脚本只声明指令表，取指/判长/译码/推进 PC 由 `common.lua` 的 `step()` 完成：普通指令自动 `env.setpc(...)`，标记 `jumps = true` 的指令（分支/跳转/mret）自己写 PC。**宿主只循环调用 `step()`，不碰内存取指、不碰 PC。**
-3. **`x0` 永不写入**（`env.wr` 内保护）。
-4. **特权副作用单点化**——`env.raise` / `env.mret` / `env.wfi` 封装宿主动作，指令 `exec` 只经 `env` 调用。
+1. **不持有状态**——`X`/`pc`/`CSR`/内存全在宿主，保证快照与回放；指令脚本只经 `core` 代理访问，不直接引用宿主对象。
+2. **取指与 PC 完全由 Lua 引擎维护**——ISA 脚本只声明指令表，取指/判长/译码/推进 PC 由 `core.lua` 的 `step()` 完成：普通指令自动 `core.setpc(...)`，标记 `jumps = true` 的指令（分支/跳转/mret）自己写 PC。**宿主只循环调用 `step()`，不碰内存取指、不碰 PC。**
+3. **`x0` 永不写入**（`core.wr` 内保护）。
+4. **特权副作用单点化**——`core.raise` / `core.mret` / `core.wfi` 封装宿主动作，指令 `exec` 只经 `core` 调用。
 5. **同名指令禁止重复注册**（`insn` 校验器保证）。
-6. **ISA 脚本与引擎解耦**——引擎在 `common.lua`，ISA 脚本可增删指令而不碰引擎；`env` 与引擎的 RV32/RV64 差异都封装在 `common.lua`。
+6. **ISA 脚本与引擎解耦**——引擎在 `core.lua`，ISA 脚本可增删指令而不碰引擎；`core` 与引擎的 RV32/RV64 差异都封装在 `core.lua`。
 
 ## 5. 已验证行为
 

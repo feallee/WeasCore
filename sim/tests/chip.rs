@@ -4,7 +4,7 @@
 use weas_sim::encoding::{i_type, s_type, u_type, Program};
 use weas_sim::Machine;
 
-const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../kernel/rv32imac.lua");
+const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/rv32imac.lua");
 const SCRIPTED_BOARD: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/scripted_board.lua"
