@@ -1776,6 +1776,11 @@ impl Machine {
                 ));
             }
         }
+        if def.chip.is_some() {
+            let inner = self.inner.borrow();
+            let chip = inner.chip.as_ref().unwrap();
+            crate::defs::validate_board(&def, chip.def())?;
+        }
         let mut inner = self.inner.borrow_mut();
         let chip = inner.chip.as_mut().unwrap();
         chip.attach_board(crate::board::Board::from_def(def.clone()));
@@ -1817,6 +1822,15 @@ impl Machine {
     /// Transmitted bytes from the console UART, for diagnostics/tests.
     pub fn chip_tx_bytes(&self) -> Vec<u8> {
         self.inner.borrow().chip.as_ref().map(|c| c.tx_bytes().to_vec()).unwrap_or_default()
+    }
+
+    /// Lowest enabled PFIC interrupt currently pending, for board-level tests.
+    pub fn chip_pending_irq(&self) -> Option<u32> {
+        self.inner
+            .borrow()
+            .chip
+            .as_ref()
+            .and_then(|c| c.pending_irq())
     }
 
     pub fn xlen(&self) -> u8 {
@@ -1921,6 +1935,21 @@ impl Machine {
 
     pub fn mem_write_bytes(&mut self, addr: u32, data: &[u8]) {
         self.mem_write_bytes64(addr as u64, data);
+    }
+
+    /// Write a full 32-bit MMIO register in one bus transaction. `mem_write_bytes`
+    /// intentionally writes byte-by-byte, which is wrong for OR-to-set PFIC
+    /// registers used by the EVT IRQ tests and by guest `sw` instructions.
+    pub fn mem_write_u32(&mut self, addr: u32, value: u32) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(chip) = &mut inner.chip {
+            let _ = chip.write(4, addr as u64, value as u64);
+            return;
+        }
+        let a = addr as usize;
+        if a.checked_add(4).map_or(false, |end| end <= inner.mem.len()) {
+            inner.mem[a..a + 4].copy_from_slice(&value.to_le_bytes());
+        }
     }
 
     pub fn mem_write_bytes64(&mut self, addr: u64, data: &[u8]) {

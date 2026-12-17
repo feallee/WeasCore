@@ -75,6 +75,51 @@ impl Board {
         out
     }
 
+    /// Other chip pins joined to this pin by a jumper-style net.
+    pub fn pins_on_pin(&self, port: &str, bit: u32) -> Vec<(String, u32)> {
+        let mut out = Vec::new();
+        for net in &self.def.nets {
+            if !net.points.iter().any(|p| {
+                matches!(p, Endpoint::Pin { port: pp, bit: bb } if pp == port && *bb == bit)
+            }) {
+                continue;
+            }
+            for p in &net.points {
+                if let Endpoint::Pin { port: pp, bit: bb } = p {
+                    if pp == port && *bb == bit { continue; }
+                    let peer = (pp.clone(), *bb);
+                    if !out.contains(&peer) { out.push(peer); }
+                }
+            }
+        }
+        out
+    }
+
+    /// UART receive instances wired to a transmit instance by a net.
+    pub fn uart_rx_targets(&self, tx: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        for net in &self.def.nets {
+            if !net.points.iter().any(|p| matches!(p, Endpoint::UartTx(u) if *u == tx)) {
+                continue;
+            }
+            for p in &net.points {
+                if let Endpoint::UartRx(rx) = p {
+                    if !out.contains(rx) { out.push(*rx); }
+                }
+            }
+        }
+        out
+    }
+
+    /// IRQ declared by a board route, falling back to the component's own IRQ.
+    pub fn irq_for_source(&self, source: &str) -> Option<u32> {
+        self.def
+            .irqs
+            .iter()
+            .find(|r| r.source == source || r.name == source)
+            .map(|r| r.irq)
+    }
+
     /// Drive one LED component by name using the generic model.
     pub fn set_led(&mut self, name: &str, level: bool) {
         if let Some(i) = self.comp_index(name) {

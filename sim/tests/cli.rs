@@ -249,3 +249,21 @@ fn cli_board_lua_filename_self_contained() {
     );
     assert!(stdout.contains("ELF32: entry="), "stdout={stdout}");
 }
+
+/// The EVT board is also a self-contained single-board entry point.
+#[test]
+fn cli_evt_board_self_contained() {
+    let out = Command::new(env!("CARGO_BIN_EXE_weas-sim"))
+        .args(["--board", "ch32v307_evt.lua", "--max-steps", "1"])
+        .output()
+        .expect("run weas-sim");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("board: CH32V307EVT (ch32v307_evt.lua)"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("chip: CH32V307VCT6 (from board)"), "stdout={stdout}");
+    assert!(stdout.contains("ELF32: entry="), "stdout={stdout}");
+}

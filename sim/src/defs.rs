@@ -62,6 +62,8 @@ pub enum Endpoint {
     Pin { port: String, bit: u32 },
     /// A chip UART transmit line by instance index.
     UartTx(usize),
+    /// A chip UART receive line by instance index.
+    UartRx(usize),
     /// A board component pin, e.g. `LED1.A`.
     Component { name: String, pin: String },
 }
@@ -93,8 +95,39 @@ pub struct NetSpec {
 }
 
 #[derive(Clone, Debug)]
+pub struct ClockSpec {
+    pub name: String,
+    pub source: String,
+    pub frequency_hz: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResetSpec {
+    pub name: String,
+    pub target: String,
+    pub active_low: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct IrqRouteSpec {
+    pub name: String,
+    pub source: String,
+    pub irq: u32,
+    pub trigger: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct DmaRouteSpec {
+    pub name: String,
+    pub request: String,
+    pub channel: u32,
+    pub target: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct BoardDef {
     pub name: String,
+    pub description: Option<String>,
     pub chip: Option<String>,
     /// Board-owned execution setup, so Linux-style targets need no CLI flags.
     pub kernel: Option<String>,
@@ -102,8 +135,13 @@ pub struct BoardDef {
     pub mem_size: Option<usize>,
     pub max_steps: Option<u64>,
     pub tohost: Option<u32>,
+    pub reset_pc: Option<u64>,
     pub components: Vec<ComponentSpec>,
     pub nets: Vec<NetSpec>,
+    pub clocks: Vec<ClockSpec>,
+    pub resets: Vec<ResetSpec>,
+    pub irqs: Vec<IrqRouteSpec>,
+    pub dma: Vec<DmaRouteSpec>,
     pub path: PathBuf,
 }
 
@@ -183,6 +221,15 @@ fn array_of_tables(t: &Table, key: &str) -> Result<Vec<Table>, String> {
     let arr = t
         .get::<Table>(key)
         .map_err(|_| format!("missing table array `{key}`"))?;
+    let mut out = Vec::new();
+    for item in arr.sequence_values::<Table>() {
+        out.push(item.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+fn opt_array_of_tables(t: &Table, key: &str) -> Result<Vec<Table>, String> {
+    let Ok(arr) = t.get::<Table>(key) else { return Ok(Vec::new()) };
     let mut out = Vec::new();
     for item in arr.sequence_values::<Table>() {
         out.push(item.map_err(|e| e.to_string())?);
@@ -391,7 +438,12 @@ fn parse_endpoint(v: &Value) -> Result<Endpoint, String> {
         return Ok(Endpoint::Pin { port, bit });
     }
     if let Some(tx) = t.get::<Value>("uart_tx").ok().and_then(|v| v.as_i64()) {
+        if tx < 0 { return Err("uart_tx index must not be negative".to_string()); }
         return Ok(Endpoint::UartTx(tx as usize));
+    }
+    if let Some(rx) = t.get::<Value>("uart_rx").ok().and_then(|v| v.as_i64()) {
+        if rx < 0 { return Err("uart_rx index must not be negative".to_string()); }
+        return Ok(Endpoint::UartRx(rx as usize));
     }
     if let Some(name) = get_opt_str(t, "component") {
         return Ok(Endpoint::Component {
@@ -399,7 +451,7 @@ fn parse_endpoint(v: &Value) -> Result<Endpoint, String> {
             pin: get_opt_str(t, "pin_at").unwrap_or_default(),
         });
     }
-    Err("net point needs `pin`, `uart_tx`, or `component`".to_string())
+    Err("net point needs `pin`, `uart_tx`, `uart_rx`, or `component`".to_string())
 }
 
 /// Load and validate a board netlist script.
@@ -407,9 +459,16 @@ pub fn load_board(script: &str) -> Result<BoardDef, String> {
     let path = resolve(script, "boards")?;
     with_table(&path, |t| {
     let name = get_str(&t, "name")?;
+    let description = get_opt_str(&t, "description");
     let chip = get_opt_str(&t, "chip");
     let kernel = get_opt_str(&t, "kernel");
-    let elf = get_opt_str(&t, "elf");
+    let mut elf = get_opt_str(&t, "elf");
+    let mut reset_pc = None;
+    if let Ok(boot) = t.get::<Table>("boot") {
+        if let Some(path) = get_opt_str(&boot, "elf") { elf = Some(path); }
+        let pc = get_opt_i64(&boot, "reset_pc", -1);
+        if pc >= 0 { reset_pc = Some(pc as u64); }
+    }
     let mem_size = get_opt_i64(&t, "mem_size", 0);
     let mem_size = if mem_size == 0 {
         None
@@ -483,17 +542,130 @@ pub fn load_board(script: &str) -> Result<BoardDef, String> {
         });
     }
 
+    let mut clocks = Vec::new();
+    for (i, c) in opt_array_of_tables(&t, "clocks")?.into_iter().enumerate() {
+        let hz = get_opt_i64(&c, "frequency_hz", 0);
+        if hz <= 0 {
+            return Err(format!("clock {i}: `frequency_hz` must be positive"));
+        }
+        clocks.push(ClockSpec {
+            name: get_str(&c, "name")?,
+            source: get_opt_str(&c, "source").unwrap_or_else(|| "unspecified".to_string()),
+            frequency_hz: hz as u64,
+        });
+    }
+
+    let mut resets = Vec::new();
+    for (_, r) in opt_array_of_tables(&t, "resets")?.into_iter().enumerate() {
+        resets.push(ResetSpec {
+            name: get_str(&r, "name")?,
+            target: get_str(&r, "target")?,
+            active_low: get_opt_bool(&r, "active_low", true),
+        });
+    }
+
+    let mut irqs = Vec::new();
+    for (i, r) in opt_array_of_tables(&t, "irqs")?.into_iter().enumerate() {
+        let irq = get_opt_i64(&r, "irq", -1);
+        if !(0..=u32::MAX as i64).contains(&irq) {
+            return Err(format!("irq route {i}: `irq` out of range"));
+        }
+        irqs.push(IrqRouteSpec {
+            name: get_str(&r, "name")?,
+            source: get_str(&r, "source")?,
+            irq: irq as u32,
+            trigger: get_opt_str(&r, "trigger").unwrap_or_else(|| "level".to_string()),
+        });
+    }
+
+    let mut dma = Vec::new();
+    for (i, d) in opt_array_of_tables(&t, "dma")?.into_iter().enumerate() {
+        let channel = get_opt_i64(&d, "channel", -1);
+        if !(0..=u32::MAX as i64).contains(&channel) {
+            return Err(format!("dma route {i}: `channel` out of range"));
+        }
+        dma.push(DmaRouteSpec {
+            name: get_str(&d, "name")?,
+            request: get_str(&d, "request")?,
+            channel: channel as u32,
+            target: get_str(&d, "target")?,
+        });
+    }
+
     Ok(BoardDef {
         name,
+        description,
         chip,
         kernel,
         elf,
         mem_size,
         max_steps,
         tohost,
+        reset_pc,
         components,
         nets,
+        clocks,
+        resets,
+        irqs,
+        dma,
         path: path.clone(),
     })
 })
+}
+
+/// Cross-check a loaded board against the chip it attaches to. This catches
+/// stale pin names, out-of-range UART instances and bogus IRQ routes before
+/// firmware starts instead of silently dropping a net at runtime.
+pub fn validate_board(board: &BoardDef, chip: &ChipDef) -> Result<(), String> {
+    // HTIF is CSR-based but exposes console instance 0 to the board exactly
+    // like a UART, so count both kinds when validating netlist endpoints.
+    let console_count = chip
+        .peripherals
+        .iter()
+        .filter(|p| p.kind == "uart" || (p.kind == "htif" && p.console))
+        .count();
+    let irq_count = chip
+        .peripherals
+        .iter()
+        .find(|p| p.kind == "pfic")
+        .map(|p| p.irq_count)
+        .unwrap_or(0);
+    for net in &board.nets {
+        for point in &net.points {
+            match point {
+                Endpoint::Pin { port, bit } => {
+                    let known = chip.peripherals.iter().any(|p| {
+                        p.kind == "gpio" && *bit < 32 && p.ports.iter().any(|x| x == port)
+                    });
+                    if !known {
+                        return Err(format!(
+                            "net `{}`: chip {} has no GPIO pin {}",
+                            net.name, chip.name, port
+                        ));
+                    }
+                }
+                Endpoint::UartTx(i) | Endpoint::UartRx(i) if *i >= console_count => {
+                    return Err(format!(
+                        "net `{}`: console/UART instance {} out of range (chip has {})",
+                        net.name, i, console_count
+                    ));
+                }
+                Endpoint::Component { name, .. } => {
+                    if !board.components.iter().any(|c| c.name == *name) {
+                        return Err(format!("net `{}`: unknown component `{name}`", net.name));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for route in &board.irqs {
+        if irq_count > 0 && route.irq as usize >= irq_count {
+            return Err(format!(
+                "irq route `{}`: IRQ {} out of range (PFIC has {})",
+                route.name, route.irq, irq_count
+            ));
+        }
+    }
+    Ok(())
 }

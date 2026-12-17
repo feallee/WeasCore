@@ -160,3 +160,81 @@ fn board_netlist_propagation() {
     assert_ne!(m.mem_read_u32(0x4001_1008) & (1 << 13), 0);
     assert!(weas_sim::defs::load_board("no_such_board").is_err());
 }
+
+const EVT_BOARD: &str = "ch32v307_evt";
+
+/// EVT board definition carries declarative clocks/resets/IRQ routes and the
+/// official USART2/3 cross wires; IRQ numbers come from the EVT header.
+#[test]
+fn evt_board_definition() {
+    let board = weas_sim::defs::load_board(EVT_BOARD).unwrap();
+    assert_eq!(board.name, "CH32V307EVT");
+    assert_eq!(board.clocks.len(), 3);
+    assert!(board
+        .clocks
+        .iter()
+        .any(|c| c.name == "HSE" && c.frequency_hz == 8_000_000));
+    assert_eq!(board.resets[0].name, "NRST");
+    assert!(board.irqs.iter().any(|r| r.name == "KEY1" && r.irq == 22));
+    assert!(board.nets.iter().any(|n| n
+        .points
+        .iter()
+        .any(|p| matches!(p, weas_sim::defs::Endpoint::UartRx(2)))));
+
+    let chip = weas_sim::defs::load_chip("ch32v307").unwrap();
+    weas_sim::defs::validate_board(&board, &chip).unwrap();
+    assert_eq!(
+        chip.peripherals
+            .iter()
+            .find(|p| p.name == "USART1")
+            .unwrap()
+            .irq,
+        53
+    );
+    assert_eq!(
+        chip.peripherals
+            .iter()
+            .find(|p| p.name == "USART3")
+            .unwrap()
+            .irq,
+        55
+    );
+}
+
+/// EVT LEDs sit between VCC and the GPIO pin, so a low pin lights the LED.
+#[test]
+fn evt_led_is_active_low() {
+    let mut m = Machine::with_mem_size(KERNEL, 1 << 20).unwrap();
+    m.set_board(EVT_BOARD).unwrap();
+
+    m.mem_write_bytes(0x4001_080C, &1u32.to_le_bytes());
+    assert_eq!(m.board_leds(), vec![("LED1".to_string(), false), ("LED2".to_string(), false)]);
+    m.mem_write_bytes(0x4001_080C, &0u32.to_le_bytes());
+    assert_eq!(m.board_leds()[0], ("LED1".to_string(), true));
+}
+
+/// KEY1 is jumpered to PA0 and its board IRQ route is EXTI0_IRQn (22).
+#[test]
+fn evt_button_raises_board_irq() {
+    let mut m = Machine::with_mem_size(KERNEL, 1 << 20).unwrap();
+    m.set_board(EVT_BOARD).unwrap();
+    m.mem_write_u32(0xE000_E100, 1u32 << 22); // PFIC ISER[0]
+    m.board_set_button("KEY1", true).unwrap();
+    assert_eq!(m.chip_pending_irq(), Some(22));
+}
+
+/// Official USART_Interrupt wires: USART2.TX -> USART3.RX and back.
+#[test]
+fn evt_uart_cross_wire_routes_bytes() {
+    let mut m = Machine::with_mem_size(KERNEL, 1 << 20).unwrap();
+    m.set_board(EVT_BOARD).unwrap();
+
+    m.mem_write_u32(0x4000_480C, 1u32 << 5); // USART3 RXNEIE
+    m.mem_write_u32(0xE000_E104, 1u32 << 23); // PFIC ISER[1], IRQ55
+    m.mem_write_bytes(0x4000_4404, &('X' as u16).to_le_bytes()); // USART2 DATAR
+
+    assert_ne!(m.mem_read_u32(0x4000_4800) & 0x20, 0); // USART3 RXNE
+    assert_eq!(m.chip_pending_irq(), Some(55));
+    assert_eq!(m.mem_read_bytes(0x4000_4804, 1), vec![b'X']);
+    assert_eq!(m.mem_read_u32(0x4000_4800) & 0x20, 0);
+}

@@ -154,6 +154,10 @@ impl Chip {
         &self.def.name
     }
 
+    pub fn def(&self) -> &ChipDef {
+        &self.def
+    }
+
     pub fn reset_pc(&self) -> u64 {
         self.def.reset_pc
     }
@@ -210,11 +214,18 @@ impl Chip {
             .as_mut()
             .and_then(|b| b.set_button(name, pressed))
             .ok_or_else(|| format!("button `{name}` not connected on board"))?;
-        let (level, irq) = self
+        let (level, mut irq) = self
             .script
             .as_ref()
             .and_then(|s| s.comp_button(name, pressed))
             .unwrap_or((default_level, default_irq));
+        if irq == 0 {
+            irq = self
+                .board
+                .as_ref()
+                .and_then(|b| b.irq_for_source(name))
+                .unwrap_or(0);
+        }
         if let Some(on) = self.script.as_ref().and_then(|s| s.comp_state(name)) {
             if let Some(b) = self.board.as_mut() {
                 b.set_component_state(name, on);
@@ -235,6 +246,38 @@ impl Chip {
             if bit < 32 {
                 if level { g[idx].inn |= 1 << bit; } else { g[idx].inn &= !(1 << bit); }
             }
+        }
+    }
+
+    /// Drive every endpoint on a GPIO net: board components (LEDs with
+    /// active-low inversion) and peer chip pins joined by a jumper.
+    fn drive_pin_net(&mut self, port: &str, bit: u32, level: bool) {
+        let names = self
+            .board
+            .as_ref()
+            .map(|b| b.components_on_pin(port, bit))
+            .unwrap_or_default();
+        for name in names {
+            let handled = self
+                .script
+                .as_ref()
+                .map_or(false, |s| s.comp_gpio(&name, level));
+            if handled {
+                let state = self.script.as_ref().and_then(|s| s.comp_state(&name));
+                if let (Some(b), Some(on)) = (self.board.as_mut(), state) {
+                    b.set_component_state(&name, on);
+                }
+            } else if let Some(board) = &mut self.board {
+                board.set_led(&name, level);
+            }
+        }
+        let peers = self
+            .board
+            .as_ref()
+            .map(|b| b.pins_on_pin(port, bit))
+            .unwrap_or_default();
+        for (peer_port, peer_bit) in peers {
+            self.set_pin_level(&peer_port, peer_bit, level);
         }
     }
 
@@ -489,25 +532,7 @@ impl Chip {
                 .map(|bit| (bit, new & (1 << bit) != 0))
                 .collect();
             for (bit, level) in changed {
-                let names = self
-                    .board
-                    .as_ref()
-                    .map(|b| b.components_on_pin(&port, bit))
-                    .unwrap_or_default();
-                for name in names {
-                    let handled = self
-                        .script
-                        .as_ref()
-                        .map_or(false, |s| s.comp_gpio(&name, level));
-                    if handled {
-                        let state = self.script.as_ref().and_then(|s| s.comp_state(&name));
-                        if let (Some(b), Some(on)) = (self.board.as_mut(), state) {
-                            b.set_component_state(&name, on);
-                        }
-                    } else if let Some(board) = &mut self.board {
-                        board.set_led(&name, level);
-                    }
-                }
+                self.drive_pin_net(&port, bit, level);
             }
         }
         if unknown { self.warn(addr, instret, true); }
@@ -519,12 +544,37 @@ impl Chip {
         self.peri_at("uart", addr).map(|(i, off)| (i, off as usize))
     }
 
+    /// Peripheral index -> UART instance index used by netlist endpoints.
+    fn uart_instance_index(&self, pi: usize) -> Option<usize> {
+        if self.def.peripherals.get(pi)?.kind != "uart" { return None; }
+        Some(self.def.peripherals[..pi].iter().filter(|p| p.kind == "uart").count())
+    }
+
+    /// UART instance index -> peripheral index.
+    fn uart_peripheral_index(&self, instance: usize) -> Option<usize> {
+        self.def
+            .peripherals
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.kind == "uart")
+            .nth(instance)
+            .map(|(i, _)| i)
+    }
+
     fn read_uart(&mut self, addr: u64, _instret: u64) -> Option<u64> {
         let (pi, off) = self.uart_at(addr)?;
         let PeriState::Uart(u) = &mut self.states[pi] else { return None };
         Some(match off {
-            0x00 => (u.statr | 0x80 | 0x40) as u64,
-            0x04 => u.rx.pop_front().unwrap_or(0) as u64,
+            0x00 => {
+                let mut s = u.statr | 0x80 | 0x40; // TXE | TC
+                if !u.rx.is_empty() { s |= 0x20; } // RXNE
+                s as u64
+            }
+            0x04 => {
+                let b = u.rx.pop_front().unwrap_or(0);
+                u.statr &= !(1 << 5);
+                b as u64
+            }
             0x08 => u.brr as u64,
             0x0C => u.cr1 as u64,
             0x10 => u.cr2 as u64,
@@ -545,6 +595,7 @@ impl Chip {
                 let p = &self.def.peripherals[pi];
                 (p.irq, p.console)
             };
+            let instance = self.uart_instance_index(pi);
             let mut tx_irq = false;
             if let PeriState::Uart(u) = &mut self.states[pi] {
                 u.statr &= !(1 << 6);
@@ -552,12 +603,30 @@ impl Chip {
                 tx_irq = u.cr1 & (1 << 7) != 0;
             }
             self.tx_log.push(b);
-            let consumed = self.console_tx(pi, b);
+            let consumed = instance
+                .map_or(false, |i| self.console_tx(i, b));
             if !consumed && console {
                 print!("{}", b as char);
                 let _ = std::io::Write::flush(&mut std::io::stdout());
             }
             if tx_irq { self.pending.insert(irq); }
+
+            // Board-level UART wires: TX on this instance feeds RX queues of
+            // every uart_rx endpoint joined to the same net (EVT USART2/3).
+            let rx_targets = instance
+                .and_then(|i| self.board.as_ref().map(|b| b.uart_rx_targets(i)))
+                .unwrap_or_default();
+            let mut rx_irqs = Vec::new();
+            for target in rx_targets {
+                let Some(tpi) = self.uart_peripheral_index(target) else { continue };
+                let mut fire = false;
+                if let PeriState::Uart(tu) = &mut self.states[tpi] {
+                    tu.rx.push_back(b);
+                    if tu.cr1 & (1 << 5) != 0 { fire = true; }
+                }
+                if fire { rx_irqs.push(self.def.peripherals[tpi].irq); }
+            }
+            for rx_irq in rx_irqs { self.pending.insert(rx_irq); }
             let _ = width;
             return true;
         }

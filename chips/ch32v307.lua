@@ -27,14 +27,15 @@ return {
     { name = "GPIO", kind = "gpio", base = 0x40010800, size = 0x1400,
       stride = 0x400, ports = { "A", "B", "C", "D", "E" } },
 
-    { name = "USART1", kind = "uart", base = 0x40013800, size = 0x20, irq = 37, console = true },
-    { name = "USART2", kind = "uart", base = 0x40004400, size = 0x20, irq = 38 },
-    { name = "USART3", kind = "uart", base = 0x40004800, size = 0x20, irq = 39 },
-    { name = "UART4",  kind = "uart", base = 0x40004C00, size = 0x20, irq = 40 },
-    { name = "UART5",  kind = "uart", base = 0x40005000, size = 0x20, irq = 41 },
-    { name = "USART6", kind = "uart", base = 0x40005400, size = 0x20, irq = 42 },
-    { name = "UART7",  kind = "uart", base = 0x40005800, size = 0x20, irq = 43 },
-    { name = "UART8",  kind = "uart", base = 0x40005C00, size = 0x20, irq = 44 },
+    -- IRQ numbers follow EXAM/SRC/Peripheral/inc/ch32v30x.h (CH32V30x_D8C).
+    { name = "USART1", kind = "uart", base = 0x40013800, size = 0x20, irq = 53, console = true },
+    { name = "USART2", kind = "uart", base = 0x40004400, size = 0x20, irq = 54 },
+    { name = "USART3", kind = "uart", base = 0x40004800, size = 0x20, irq = 55 },
+    { name = "UART4",  kind = "uart", base = 0x40004C00, size = 0x20, irq = 68 },
+    { name = "UART5",  kind = "uart", base = 0x40005000, size = 0x20, irq = 69 },
+    { name = "USART6", kind = "uart", base = 0x40005400, size = 0x20, irq = 87 },
+    { name = "UART7",  kind = "uart", base = 0x40005800, size = 0x20, irq = 88 },
+    { name = "UART8",  kind = "uart", base = 0x40005C00, size = 0x20, irq = 89 },
 
     { name = "PFIC", kind = "pfic", base = 0xE000E000, size = 0x1000, irq_count = 128 },
     { name = "SysTick", kind = "systick", base = 0xE000E010, size = 0x10, irq = 1 },
