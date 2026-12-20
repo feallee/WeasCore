@@ -4,7 +4,7 @@
 name = "weas-sim"
 version = "0.1.0"
 edition = "2021"
-description = "WeasCore RISC-V simulator host (Rust + LuaJIT via mlua, loads core/rv32imac.lua)"
+description = "WeasCore RISC-V simulator host (Rust + LuaJIT via mlua, loads cores/rv32imac.lua)"
 
 [lib]
 name = "weas_sim"

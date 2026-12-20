@@ -318,6 +318,6 @@ impl Elf64 {
     }
 
     pub fn symbol(&self, name: &str) -> Option<u64> {
-        self.symbols.get(name).copied()
+          self.symbols.get(name).copied()
     }
 }

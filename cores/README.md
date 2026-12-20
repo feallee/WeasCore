@@ -1,6 +1,6 @@
 # 内核 Lua 脚本
 
-**一个 ISA 文件 = ISA 声明 + 纯指令表**（`rv32imac.lua` / `rv64imac.lua`）：只有一次 `isa{...}` 和一串 `insn{...}` 块。其余全部在**一份**公用 Lua 模块 `core/core.lua` 里：辅助函数对象 `core`、`insn` 校验器、以及整套取指/译码/步进/反汇编引擎。脚本用 `require("core")` 加载它；`isa{...}` 声明配置并装配 `core`，宿主在脚本执行后调用 `core.install()` 由指令表构建引擎并暴露 `step` 等全局函数（见 `sim/src/helpers.rs` / `machine.rs`）。指令脚本自身只写指令表，通过 `core.rd` / `core.wr` / `core.band` / `core.BADD` 等调用辅助函数。
+**一个 ISA 文件 = ISA 声明 + 纯指令表**（`rv32imac.lua` / `rv64imac.lua`）：只有一次 `isa{...}` 和一串 `insn{...}` 块。其余全部在**一份**公用 Lua 模块 `cores/core.lua` 里：辅助函数对象 `core`、`insn` 校验器、以及整套取指/译码/步进/反汇编引擎。脚本用 `require("core")` 加载它；`isa{...}` 声明配置并装配 `core`，宿主在脚本执行后调用 `core.install()` 由指令表构建引擎并暴露 `step` 等全局函数（见 `sim/src/helpers.rs` / `machine.rs`）。指令脚本自身只写指令表，通过 `core.rd` / `core.wr` / `core.band` / `core.BADD` 等调用辅助函数。
 
 ```lua
 -- ISA 文件全部内容：
@@ -50,7 +50,7 @@ require("core").isa{
 | `core.raise(cause)` / `core.mret()` / `core.wfi()` | 抛异常 / 特权切换 / 空闲提示 |
 | `core.legacy` | 旧版 ABI 标志（由宿主按 `abi` 设置）；helper 与指令据此选择 32/64 位语义 |
 | `core.band` / `core.BAND` / `core.mul*` / `core.BADD` / `core.sext` … | 算术 / 位运算辅助函数（见 §2.1） |
-| `require("core")` | 加载公用模块 `core/core.lua`（宿主编译期嵌入并注册到 `package.loaded`，不读文件） |
+| `require("core")` | 加载公用模块 `cores/core.lua`（宿主编译期嵌入并注册到 `package.loaded`，不读文件） |
 | `require("core").isa(t)` | 声明内核配置，替代旧的 `profile{...}`；内部调用宿主 `profile(t)` 设置 xlen/ABI、装配 `core`，并安装全局 `insn` 构造器 |
 | `require("core").install()` | 宿主在 ISA 脚本执行后调用；按指令表构建译码索引与字段表，暴露 `step`/`isa_count`/`isa_has`/`disasm` 全局 |
 | `insn{...}` | 全局构造器（由 `isa` 安装）；在指令表里逐条注册指令并做加载期校验， ISA 脚本只写这些块 |
@@ -79,7 +79,7 @@ core.MASK             -- 常量（另见 core.SIGN / core.B / core.M32 / core.bi
 | 原子 | `amo`/`lr`/`sc`（保留集随 `core` 的闭包持有） |
 | 浮点（RV64） | `f2bits`/`bits2f`/`d2bits`/`bits2d`/`f32`/`fsign`/`rne`/`cvt_*`/`fclass*`/`fmvx*`/`fmv*x` |
 
-`core` 内部封装了对 `X`/`FR`/`Mem`/`Csr`/`pc`/`set_pc`/`raise`/`mret`/`wfi`/`legacy` 这些宿主对象/全局的访问，指令脚本**不直接引用它们**，一切经 `core`。因此算术语义与宿主访问的修正都集中在公用封装脚本 `core/core.lua` 一处，指令脚本只负责调度指令行为。
+`core` 内部封装了对 `X`/`FR`/`Mem`/`Csr`/`pc`/`set_pc`/`raise`/`mret`/`wfi`/`legacy` 这些宿主对象/全局的访问，指令脚本**不直接引用它们**，一切经 `core`。因此算术语义与宿主访问的修正都集中在公用封装脚本 `cores/core.lua` 一处，指令脚本只负责调度指令行为。
 
 ## 3. 指令定义
 

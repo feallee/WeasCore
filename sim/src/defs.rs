@@ -142,6 +142,8 @@ pub struct BoardDef {
     pub resets: Vec<ResetSpec>,
     pub irqs: Vec<IrqRouteSpec>,
     pub dma: Vec<DmaRouteSpec>,
+    /// Optional device script that owns components/nets/behavior/topology.
+    pub device_path: Option<PathBuf>,
     pub path: PathBuf,
 }
 
@@ -372,7 +374,7 @@ pub fn load_chip_from(script: &str, base: Option<&Path>) -> Result<ChipDef, Stri
         if !matches!(
             kind.as_str(),
             "gpio" | "uart" | "pfic" | "systick" | "scnt" | "rcc" | "rom" | "null"
-            | "htif" | "unimplemented"
+            | "htif" | "unimplemented" | "exti" | "timer" | "dma"
         ) {
             return Err(format!("peripheral {i}: unknown kind `{kind}`"));
         }
@@ -454,10 +456,13 @@ fn parse_endpoint(v: &Value) -> Result<Endpoint, String> {
     Err("net point needs `pin`, `uart_tx`, `uart_rx`, or `component`".to_string())
 }
 
-/// Load and validate a board netlist script.
-pub fn load_board(script: &str) -> Result<BoardDef, String> {
-    let path = resolve(script, "boards")?;
-    with_table(&path, |t| {
+/// Parse an already-evaluated board table. A device script may have been
+/// merged into it by `load_board`, so this function stays unaware of paths.
+fn parse_board_table(
+    t: &Table,
+    path: &Path,
+    device_path: Option<PathBuf>,
+) -> Result<BoardDef, String> {
     let name = get_str(&t, "name")?;
     let description = get_opt_str(&t, "description");
     let chip = get_opt_str(&t, "chip");
@@ -608,9 +613,40 @@ pub fn load_board(script: &str) -> Result<BoardDef, String> {
         resets,
         irqs,
         dma,
-        path: path.clone(),
+        device_path,
+        path: path.to_path_buf(),
     })
-})
+}
+
+/// Load and validate a board script. If it declares `device = "..."`, the
+/// device script is merged into the board table under `devices/`, so the
+/// board stays a thin manifest (chip + boot) and the device owns components,
+/// nets and topology.
+pub fn load_board(script: &str) -> Result<BoardDef, String> {
+    let path = resolve(script, "boards")?;
+    let lua = Lua::new();
+    let board = load_table(&lua, &path)?;
+    // Do not pass the board directory as `base`: a board and its device often
+    // share a name, and the board-local file would shadow devices/<name>.lua.
+    let device_path = get_opt_str(&board, "device")
+        .map(|spec| resolve_from(&spec, "devices", None))
+        .transpose()?;
+    if let Some(device_path) = &device_path {
+        let device = load_table(&lua, device_path)?;
+        for pair in device.clone().pairs::<Value, Value>() {
+            let (key, value) = pair.map_err(|e| e.to_string())?;
+            if let Value::String(k) = &key {
+                if matches!(
+                    k.to_str().ok().as_deref(),
+                    Some("name" | "chip" | "kernel" | "elf" | "mem_size" | "max_steps" | "tohost" | "boot")
+                ) {
+                    continue;
+                }
+            }
+            board.set(key, value).map_err(|e| e.to_string())?;
+        }
+    }
+    parse_board_table(&board, &path, device_path)
 }
 
 /// Cross-check a loaded board against the chip it attaches to. This catches

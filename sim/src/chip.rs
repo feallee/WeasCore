@@ -89,6 +89,57 @@ struct Rcc {
     apb2: u32,
 }
 
+#[derive(Clone)]
+struct Exti {
+    /// AFIO_EXTICR1..4, one byte per group of four EXTI lines.
+    afio_exticr: [u8; 4],
+    imr: u32,
+    rtsr: u32,
+    ftsr: u32,
+    pr: u32,
+    /// Last seen input level; KEY-style nets start pulled high.
+    level: u32,
+}
+
+impl Default for Exti {
+    fn default() -> Self {
+        Self {
+            afio_exticr: [0; 4],
+            imr: 0,
+            rtsr: 0,
+            ftsr: 0,
+            pr: 0,
+            level: 0xFFFF_FFFF,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Timer {
+    cr1: u32,
+    dier: u32,
+    sr: u32,
+    cnt: u32,
+    psc: u32,
+    arr: u32,
+    rcr: u32,
+    ccr: [u32; 4],
+}
+
+#[derive(Clone, Default)]
+struct DmaChannel {
+    ccr: u32,
+    cndtr: u32,
+    cpar: u32,
+    cmar: u32,
+}
+
+#[derive(Clone, Default)]
+struct Dma {
+    isr: u32,
+    ch: [DmaChannel; 7],
+}
+
 enum PeriState {
     Gpio(Vec<Gpio>),
     Uart(Uart),
@@ -96,6 +147,9 @@ enum PeriState {
     SysTick(SysTick),
     SysCnt(SysCnt),
     Rcc(Rcc),
+    Exti(Exti),
+    Timer(Timer),
+    Dma(Dma),
     Null,
     Rom,
     Unimplemented,
@@ -133,6 +187,9 @@ impl Chip {
                 "systick" => PeriState::SysTick(SysTick::default()),
                 "scnt" => PeriState::SysCnt(SysCnt::default()),
                 "rcc" => PeriState::Rcc(Rcc::default()),
+                "exti" => PeriState::Exti(Exti::default()),
+                "timer" => PeriState::Timer(Timer::default()),
+                "dma" => PeriState::Dma(Dma::default()),
                 "rom" => PeriState::Rom,
                 "null" => PeriState::Null,
                 _ => PeriState::Unimplemented,
@@ -197,7 +254,13 @@ impl Chip {
 
     /// Load the `behavior` callbacks from the chip and board scripts.
     pub fn attach_script(&mut self, board_def: &BoardDef) -> Result<(), String> {
-        let host = ScriptHost::new(&self.def.path, &board_def.path, &self.def, board_def)?;
+        let host = ScriptHost::new(
+            &self.def.path,
+            &board_def.path,
+            board_def.device_path.as_deref(),
+            &self.def,
+            board_def,
+        )?;
         self.script = Some(host);
         Ok(())
     }
@@ -233,8 +296,14 @@ impl Chip {
         }
         if !port.is_empty() {
             self.set_pin_level(&port, bit, level);
+            // Button nets drive the input latch; notify EXTI explicitly so a
+            // press from the reset state still produces its first edge.
+            if self.kind_index("exti").is_some() {
+                self.notify_exti(&port, bit, level);
+            }
         }
-        if irq != 0 {
+        // Boards without EXTI keep the legacy direct button -> PFIC route.
+        if irq != 0 && self.kind_index("exti").is_none() {
             self.pending.insert(irq);
         }
         Ok(())
@@ -244,7 +313,8 @@ impl Chip {
         let Some((pi, idx)) = self.gpio_port(port) else { return };
         if let PeriState::Gpio(g) = &mut self.states[pi] {
             if bit < 32 {
-                if level { g[idx].inn |= 1 << bit; } else { g[idx].inn &= !(1 << bit); }
+                let mask = 1 << bit;
+                if level { g[idx].inn |= mask; } else { g[idx].inn &= !mask; }
             }
         }
     }
@@ -381,6 +451,15 @@ impl Chip {
         if let Some(v) = self.read_rcc(addr, width) {
             return Some(Ok(v));
         }
+        if let Some(v) = self.read_exti(addr, width) {
+            return Some(Ok(v));
+        }
+        if let Some(v) = self.read_timer(addr, width) {
+            return Some(Ok(v));
+        }
+        if let Some(v) = self.read_dma(addr, width) {
+            return Some(Ok(v));
+        }
         if let Some((pi, off)) = self.peri_at("rom", addr) {
             let word = off & !3;
             let val = self.def.peripherals[pi]
@@ -427,6 +506,15 @@ impl Chip {
         if self.write_rcc(addr, width, value, instret) {
             return Some(Ok(()));
         }
+        if self.write_exti(addr, width, value) {
+            return Some(Ok(()));
+        }
+        if self.write_timer(addr, width, value) {
+            return Some(Ok(()));
+        }
+        if self.write_dma(addr, width, value) {
+            return Some(Ok(()));
+        }
         if self.peri_at("rom", addr).is_some() || self.peri_at("null", addr).is_some() {
             return Some(Ok(())); // ROM ignores writes
         }
@@ -453,6 +541,258 @@ impl Chip {
                 if write { "write" } else { "read" }, addr, instret
             );
         }
+    }
+
+    // ------------------------------------------------------------------ EXTI
+    fn read_exti(&self, addr: u64, width: usize) -> Option<u64> {
+        let (pi, off) = self.peri_at("exti", addr)?;
+        let PeriState::Exti(e) = &self.states[pi] else { return Some(0) };
+        let base = off & !3;
+        let byte = (off & 3) as u32;
+        let word = match base {
+            0x08..=0x14 => e.afio_exticr[((base - 0x08) / 4) as usize] as u32,
+            0x400 => e.imr,
+            0x404 => e.rtsr,
+            0x408 => e.ftsr,
+            0x414 => e.pr,
+            _ => 0,
+        };
+        let mask = match width { 1 => 0xFF, 2 => 0xFFFF, _ => 0xFFFF_FFFF };
+        Some(((word >> (byte * 8)) & mask) as u64)
+    }
+
+    fn write_exti(&mut self, addr: u64, width: usize, value: u64) -> bool {
+        let Some((pi, off)) = self.peri_at("exti", addr) else { return false };
+        let base = off & !3;
+        let byte = (off & 3) as u32;
+        let width_mask = match width { 1 => 0xFF, 2 => 0xFFFF, _ => 0xFFFF_FFFF };
+        let v = ((value & width_mask) << (byte * 8)) as u32;
+        let shift_mask = (width_mask as u32) << (byte * 8);
+        if let PeriState::Exti(e) = &mut self.states[pi] {
+            match base {
+                0x08..=0x14 => {
+                    let idx = ((base - 0x08) / 4) as usize;
+                    e.afio_exticr[idx] = v as u8;
+                }
+                0x400 => e.imr = (e.imr & !shift_mask) | v,
+                0x404 => e.rtsr = (e.rtsr & !shift_mask) | v,
+                0x408 => e.ftsr = (e.ftsr & !shift_mask) | v,
+                0x414 => e.pr &= !v, // writing 1 clears the pending bit
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Feed a GPIO level change into EXTI. The AFIO selection decides which
+    /// pin owns a line; IMR/RTSR/FTSR decide whether it raises an IRQ.
+    fn notify_exti(&mut self, port: &str, bit: u32, level: bool) {
+        if bit >= 32 { return; }
+        let port_idx = match port {
+            "A" => 0u32, "B" => 1, "C" => 2, "D" => 3, "E" => 4, _ => return,
+        };
+        let irq = {
+            let Some(pi) = self.kind_index("exti") else { return };
+            let base_irq = self.def.peripherals[pi].irq;
+            let PeriState::Exti(e) = &mut self.states[pi] else { return };
+            let selected = (e.afio_exticr[(bit / 4) as usize] >> ((bit % 4) * 4)) & 0xF;
+            if u32::from(selected) != port_idx { return; }
+            let mask = 1u32 << bit;
+            let old = e.level & mask != 0;
+            if old == level { return; }
+            if level { e.level |= mask; } else { e.level &= !mask; }
+            let edge = if e.rtsr & mask != 0 || e.ftsr & mask != 0 {
+                (level && e.rtsr & mask != 0) || (!level && e.ftsr & mask != 0)
+            } else {
+                true
+            };
+            if edge && e.imr & mask != 0 {
+                e.pr |= mask;
+                Some(base_irq + bit)
+            } else {
+                None
+            }
+        };
+        if let Some(irq) = irq { self.pending.insert(irq); }
+    }
+
+    // ----------------------------------------------------------------- Timer
+    fn read_timer(&self, addr: u64, width: usize) -> Option<u64> {
+        let (_, off) = self.peri_at("timer", addr)?;
+        let pi = self.peri_at("timer", addr)?.0;
+        let PeriState::Timer(t) = &self.states[pi] else { return Some(0) };
+        let base = off & !3;
+        let byte = (off & 3) as u32;
+        let word = match base {
+            0x00 => t.cr1,
+            0x0C => t.dier,
+            0x10 => t.sr,
+            0x24 => t.cnt,
+            0x28 => t.psc,
+            0x2C => t.arr,
+            0x30 => t.rcr,
+            0x34..=0x40 => t.ccr[((base - 0x34) / 4) as usize],
+            _ => 0,
+        };
+        let mask = match width { 1 => 0xFF, 2 => 0xFFFF, _ => 0xFFFF_FFFF };
+        Some(((word >> (byte * 8)) & mask) as u64)
+    }
+
+    fn write_timer(&mut self, addr: u64, width: usize, value: u64) -> bool {
+        let Some((pi, off)) = self.peri_at("timer", addr) else { return false };
+        let base = off & !3;
+        let byte = (off & 3) as u32;
+        let width_mask = match width { 1 => 0xFF, 2 => 0xFFFF, _ => 0xFFFF_FFFF };
+        let v = ((value & width_mask) << (byte * 8)) as u32;
+        let shift_mask = (width_mask as u32) << (byte * 8);
+        if let PeriState::Timer(t) = &mut self.states[pi] {
+            let set = |reg: &mut u32| *reg = (*reg & !shift_mask) | v;
+            match base {
+                0x00 => set(&mut t.cr1),
+                0x0C => set(&mut t.dier),
+                0x10 => t.sr &= !v,
+                0x24 => t.cnt = v,
+                0x28 => set(&mut t.psc),
+                0x2C => set(&mut t.arr),
+                0x30 => set(&mut t.rcr),
+                0x34..=0x40 => set(&mut t.ccr[((base - 0x34) / 4) as usize]),
+                0x14 => { t.cnt = 0; t.sr &= !1; } // EGR.UG
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Advance timer counters. One instruction is one timer tick; the model is
+    /// intentionally functional, not cycle-accurate.
+    fn tick_timers(&mut self) -> Option<u32> {
+        for pi in 0..self.states.len() {
+            if self.def.peripherals[pi].kind != "timer" { continue; }
+            let irq = self.def.peripherals[pi].irq;
+            let fire = if let PeriState::Timer(t) = &mut self.states[pi] {
+                if t.cr1 & 1 == 0 { continue; }
+                t.cnt = t.cnt.wrapping_add(1);
+                if t.cnt > t.arr {
+                    t.cnt = 0;
+                    t.sr |= 1;
+                    t.dier & 1 != 0
+                } else {
+                    false
+                }
+            } else { false };
+            if fire { return Some(irq); }
+        }
+        None
+    }
+
+    // ------------------------------------------------------------------- DMA
+    fn dma_channel_at(off: u64) -> Option<(usize, u64)> {
+        for i in 0..7 {
+            let base = 0x08 + 0x14 * i as u64;
+            if off >= base && off < base + 0x14 {
+                return Some((i, off - base));
+            }
+        }
+        None
+    }
+
+    fn read_dma(&self, addr: u64, width: usize) -> Option<u64> {
+        let (_, off) = self.peri_at("dma", addr)?;
+        let pi = self.peri_at("dma", addr)?.0;
+        let PeriState::Dma(d) = &self.states[pi] else { return Some(0) };
+        let mask: u64 = match width { 1 => 0xFF, 2 => 0xFFFF, _ => 0xFFFF_FFFF };
+        let word = match off {
+            0x00..=0x03 => d.isr,
+            0x04..=0x07 => 0,
+            off => {
+                let (i, reg) = Self::dma_channel_at(off)?;
+                let c = &d.ch[i];
+                match reg {
+                    0x00 => c.ccr,
+                    0x04 => c.cndtr,
+                    0x08 => c.cpar,
+                    0x0C => c.cmar,
+                    _ => 0,
+                }
+            }
+        };
+        let byte = (off & 3) as u32;
+        Some(((word >> (byte * 8)) & mask as u32) as u64)
+    }
+
+    fn write_dma(&mut self, addr: u64, width: usize, value: u64) -> bool {
+        let Some((pi, off)) = self.peri_at("dma", addr) else { return false };
+        let width_mask = match width { 1 => 0xFF, 2 => 0xFFFF, _ => 0xFFFF_FFFF };
+        let v = (value & width_mask) as u32;
+        if let PeriState::Dma(d) = &mut self.states[pi] {
+            if off == 0x04 {
+                d.isr &= !v;
+                return true;
+            }
+            let Some((i, reg)) = Self::dma_channel_at(off) else { return true };
+            let c = &mut d.ch[i];
+            let shift_mask = (width_mask as u32) << ((off & 3) as u32 * 8);
+            let shifted = (v as u64) << ((off & 3) as u32 * 8);
+            match reg {
+                0x00 => c.ccr = (c.ccr & !shift_mask) | shifted as u32,
+                0x04 => c.cndtr = (c.cndtr & !shift_mask) | shifted as u32,
+                0x08 => c.cpar = (c.cpar & !shift_mask) | shifted as u32,
+                0x0C => c.cmar = (c.cmar & !shift_mask) | shifted as u32,
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Functional DMA: one beat per instruction. Enough for the official
+    /// MEM2MEM / USART DMA examples; no bus arbitration or burst timing.
+    fn tick_dma(&mut self) -> Option<u32> {
+        let Some(pi) = self.kind_index("dma") else { return None };
+        let base_irq = self.def.peripherals[pi].irq;
+        let snapshot = match &self.states[pi] {
+            PeriState::Dma(d) => d.clone(),
+            _ => return None,
+        };
+        let mut updates = Vec::new();
+        for (i, c) in snapshot.ch.iter().enumerate() {
+            if c.ccr & 1 == 0 || c.cndtr == 0 { continue; }
+            let psize = match (c.ccr >> 8) & 3 { 0 => 1, 1 => 2, 2 => 4, _ => 4 };
+            let msize = match (c.ccr >> 10) & 3 { 0 => 1, 1 => 2, 2 => 4, _ => 4 };
+            let size = psize.min(msize);
+            let (src, dst) = if c.ccr & (1 << 4) != 0 {
+                (c.cmar as u64, c.cpar as u64)
+            } else {
+                (c.cpar as u64, c.cmar as u64)
+            };
+            let mut bytes = Vec::with_capacity(size);
+            for k in 0..size {
+                let b = self.read(1, src + k as u64)
+                    .and_then(|r| r.ok()).unwrap_or(0) as u8;
+                bytes.push(b);
+            }
+            for (k, b) in bytes.iter().enumerate() {
+                let _ = self.write(1, dst + k as u64, *b as u64);
+            }
+            let mut next = c.clone();
+            next.cndtr -= 1;
+            if c.ccr & (1 << 6) != 0 { next.cpar = c.cpar.wrapping_add(size as u32); }
+            if c.ccr & (1 << 7) != 0 { next.cmar = c.cmar.wrapping_add(size as u32); }
+            updates.push((i, next));
+        }
+        let mut fire = None;
+        if let PeriState::Dma(d) = &mut self.states[pi] {
+            for (i, next) in updates {
+                let done = next.cndtr == 0 && d.ch[i].cndtr != 0;
+                d.ch[i] = next;
+                if done {
+                    d.isr |= 1 << (4 * i + 1); // TC flag
+                    if fire.is_none() && d.ch[i].ccr & (1 << 1) != 0 {
+                        fire = Some(base_irq + i as u32);
+                    }
+                }
+            }
+        }
+        fire
     }
 
     // ------------------------------------------------------------------ GPIO
@@ -657,7 +997,7 @@ impl Chip {
         let word = |n: usize| p.iser.get(n).copied().unwrap_or(0);
         let v: u32 = match off {
             0x00..=0x0C => p.icer[(off / 4) as usize],
-            0x20..=0x2C => word((off / 4) as usize),
+            0x20..=0x2C => word(((off - 0x20) / 4) as usize),
             0x40 => p.ithresdr,
             0x48 => p.cfgr,
             0x4C => p.gisr,
@@ -676,7 +1016,9 @@ impl Chip {
             0xD10 => p.sctlr,
             _ => return None,
         };
-        Some(match width { 1 => (v & 0xFF) as u64, 2 => (v & 0xFFFF) as u64, _ => v as u64 })
+        let byte = (off & 3) as u32;
+        let mask = match width { 1 => 0xFF, 2 => 0xFFFF, _ => 0xFFFF_FFFF };
+        Some(((v >> (byte * 8)) & mask) as u64)
     }
 
     fn write_pfic(&mut self, addr: u64, width: usize, value: u64, instret: u64) -> bool {
@@ -687,6 +1029,7 @@ impl Chip {
         let mut pending_del = Vec::new();
         if let PeriState::Pfic(p) = &mut self.states[pi] {
             match off {
+                0x20..=0x2C => { let n = ((off - 0x20) / 4) as usize; p.iser[n] |= v; }
                 0x100..=0x10C => { let n = ((off - 0x100) / 4) as usize; p.iser[n] |= v; }
                 0x180..=0x18C => {
                     let n = ((off - 0x180) / 4) as usize;
@@ -880,6 +1223,14 @@ impl Chip {
                 self.pending.insert(irq);
                 return Some(irq);
             }
+        }
+        if let Some(irq) = self.tick_timers() {
+            self.pending.insert(irq);
+            return Some(irq);
+        }
+        if let Some(irq) = self.tick_dma() {
+            self.pending.insert(irq);
+            return Some(irq);
         }
         None
     }

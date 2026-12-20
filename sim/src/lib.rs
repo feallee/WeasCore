@@ -2,8 +2,8 @@
 
 //! WeasCore RISC-V simulator host (Rust + mlua).
 //!
-//! The instruction engine is a Lua kernel (`core/rv32imac.lua` or
-//! `core/rv64imac.lua`); this crate is the host that injects architectural
+//! The instruction engine is a Lua kernel (`cores/rv32imac.lua` or
+//! `cores/rv64imac.lua`); this crate is the host that injects architectural
 //! state and drives `step()`.
 pub mod board;
 pub mod chip;

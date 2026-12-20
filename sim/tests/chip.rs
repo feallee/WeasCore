@@ -4,7 +4,7 @@
 use weas_sim::encoding::{i_type, s_type, u_type, Program};
 use weas_sim::Machine;
 
-const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/rv32imac.lua");
+const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../cores/rv32imac.lua");
 const SCRIPTED_BOARD: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/scripted_board.lua"
@@ -54,8 +54,8 @@ fn usart1_tx_output() {
 /// Unimplemented MMIO reads return 0 instead of faulting (FR-C2).
 #[test]
 fn unknown_mmio_reads_zero() {
-    let mut m = machine();
-    assert_eq!(m.mem_read_u32(0x4002_0000), 0); // TIM2, not modelled yet
+    let m = machine();
+    assert_eq!(m.mem_read_u32(0x4002_0000), 0); // DMA1_ISR reset value
 }
 
 /// RCC clock-ready polling must terminate: HSEON/PLLON imply their RDY bits.
@@ -146,29 +146,40 @@ fn scripted_behavior_single_board_entry() {
 #[test]
 fn board_netlist_propagation() {
     let mut m = machine();
-    m.set_board("ch32v307_eval").unwrap();
-    assert_eq!(m.board_name(), Some("CH32V307 Eval"));
+    m.set_board("ch32v307_evt").unwrap();
+    assert_eq!(m.board_name(), Some("CH32V307EVT"));
 
-    // GPIOA.OUTDR bit0 is connected to LED1 through the scripted net.
+    // EVT LED1 is active low: GPIOA.OUTDR bit0 low lights it.
     m.mem_write_bytes(0x4001_080C, &1u32.to_le_bytes());
-    assert_eq!(m.board_leds(), vec![("LED1".to_string(), true)]);
+    assert_eq!(m.board_leds(), vec![("LED1".to_string(), false), ("LED2".to_string(), false)]);
     m.mem_write_bytes(0x4001_080C, &0u32.to_le_bytes());
-    assert_eq!(m.board_leds(), vec![("LED1".to_string(), false)]);
+    assert_eq!(m.board_leds()[0], ("LED1".to_string(), true));
 
-    // Releasing an active-low button drives PC13 high.
+    // KEY1 is jumpered to PA0; releasing the active-low button drives it high.
     m.board_set_button("KEY1", false).unwrap();
-    assert_ne!(m.mem_read_u32(0x4001_1008) & (1 << 13), 0);
+    assert_ne!(m.mem_read_u32(0x4001_0808) & 1, 0);
     assert!(weas_sim::defs::load_board("no_such_board").is_err());
 }
 
 const EVT_BOARD: &str = "ch32v307_evt";
 
-/// EVT board definition carries declarative clocks/resets/IRQ routes and the
-/// official USART2/3 cross wires; IRQ numbers come from the EVT header.
+fn enable_exti0_falling(m: &mut Machine) {
+    m.mem_write_u32(0x4001_0008, 0); // AFIO_EXTICR1: EXTI0 -> PA0
+    m.mem_write_u32(0x4001_0400, 1); // EXTI_IMR: enable line 0
+    m.mem_write_u32(0x4001_0404, 0); // EXTI_RTSR: no rising edge
+    m.mem_write_u32(0x4001_0408, 1); // EXTI_FTSR: falling edge
+    m.mem_write_u32(0xE000_E020, 1u32 << 22); // PFIC ISER word0
+}
+
+/// EVT board is now a thin manifest; the device script owns components, nets
+/// and declarative topology for the official examples.
 #[test]
 fn evt_board_definition() {
     let board = weas_sim::defs::load_board(EVT_BOARD).unwrap();
     assert_eq!(board.name, "CH32V307EVT");
+    assert!(board.device_path.as_ref().unwrap().ends_with("devices/ch32v307_evt.lua"));
+    assert_eq!(board.components.len(), 5);
+    assert!(board.nets.iter().any(|n| n.name == "tim1_pwm"));
     assert_eq!(board.clocks.len(), 3);
     assert!(board
         .clocks
@@ -176,12 +187,14 @@ fn evt_board_definition() {
         .any(|c| c.name == "HSE" && c.frequency_hz == 8_000_000));
     assert_eq!(board.resets[0].name, "NRST");
     assert!(board.irqs.iter().any(|r| r.name == "KEY1" && r.irq == 22));
+    assert!(board.dma.iter().any(|d| d.name == "mem2mem" && d.channel == 3));
     assert!(board.nets.iter().any(|n| n
         .points
         .iter()
         .any(|p| matches!(p, weas_sim::defs::Endpoint::UartRx(2)))));
 
     let chip = weas_sim::defs::load_chip("ch32v307").unwrap();
+    assert_eq!(chip.kernel.as_deref(), Some("rv32imac"));
     weas_sim::defs::validate_board(&board, &chip).unwrap();
     assert_eq!(
         chip.peripherals
@@ -199,9 +212,13 @@ fn evt_board_definition() {
             .irq,
         55
     );
+    assert!(chip.peripherals.iter().any(|p| p.kind == "exti"));
+    assert!(chip.peripherals.iter().any(|p| p.kind == "timer"));
+    assert!(chip.peripherals.iter().any(|p| p.kind == "dma"));
 }
 
-/// EVT LEDs sit between VCC and the GPIO pin, so a low pin lights the LED.
+/// GPIO_Toggle / official LED example: EVT LEDs sit between VCC and the GPIO
+/// pin, so a low pin lights the LED.
 #[test]
 fn evt_led_is_active_low() {
     let mut m = Machine::with_mem_size(KERNEL, 1 << 20).unwrap();
@@ -213,17 +230,29 @@ fn evt_led_is_active_low() {
     assert_eq!(m.board_leds()[0], ("LED1".to_string(), true));
 }
 
-/// KEY1 is jumpered to PA0 and its board IRQ route is EXTI0_IRQn (22).
+/// EXTI0 example: KEY1 is jumpered to PA0. Only the configured falling edge
+/// raises IRQ22; a rising edge with RTSR disabled does not.
 #[test]
-fn evt_button_raises_board_irq() {
+fn evt_button_raises_exti0_falling_irq() {
     let mut m = Machine::with_mem_size(KERNEL, 1 << 20).unwrap();
     m.set_board(EVT_BOARD).unwrap();
-    m.mem_write_u32(0xE000_E100, 1u32 << 22); // PFIC ISER[0]
+    enable_exti0_falling(&mut m);
+    assert_eq!(m.mem_read_u32(0x4001_0008), 0);
+    assert_eq!(m.mem_read_u32(0x4001_0400), 1);
+    assert_eq!(m.mem_read_u32(0x4001_0408), 1);
+    assert_eq!(m.mem_read_u32(0xE000_E020), 1u32 << 22);
+
     m.board_set_button("KEY1", true).unwrap();
     assert_eq!(m.chip_pending_irq(), Some(22));
+    assert_ne!(m.mem_read_u32(0x4001_0414) & 1, 0); // EXTI_PR line0
+
+    m.chip_clear_irq(22);
+    m.mem_write_u32(0x4001_0414, 1); // clear EXTI_PR
+    m.board_set_button("KEY1", false).unwrap();
+    assert_eq!(m.chip_pending_irq(), None);
 }
 
-/// Official USART_Interrupt wires: USART2.TX -> USART3.RX and back.
+/// USART_Interrupt example: USART2.TX -> USART3.RX and back.
 #[test]
 fn evt_uart_cross_wire_routes_bytes() {
     let mut m = Machine::with_mem_size(KERNEL, 1 << 20).unwrap();
@@ -237,4 +266,44 @@ fn evt_uart_cross_wire_routes_bytes() {
     assert_eq!(m.chip_pending_irq(), Some(55));
     assert_eq!(m.mem_read_bytes(0x4000_4804, 1), vec![b'X']);
     assert_eq!(m.mem_read_u32(0x4000_4800) & 0x20, 0);
+}
+
+/// TIM_INT example: TIM1 update event raises IRQ41 when UIE is enabled.
+#[test]
+fn evt_timer1_update_irq() {
+    let mut m = Machine::with_mem_size(KERNEL, 1 << 20).unwrap();
+    m.set_board(EVT_BOARD).unwrap();
+    m.mem_write_u32(0xE000_E104, 1u32 << 9); // PFIC ISER[1], IRQ41
+    m.mem_write_u32(0x4001_2C2C, 4); // TIM1 ARR
+    m.mem_write_u32(0x4001_2C0C, 1); // TIM1 DIER.UIE
+    m.mem_write_u32(0x4001_2C00, 1); // TIM1 CR1.CEN
+
+    for _ in 0..6 {
+        m.chip_tick();
+    }
+    assert_eq!(m.chip_pending_irq(), Some(41));
+    assert_ne!(m.mem_read_u32(0x4001_2C10) & 1, 0); // TIM1_SR.UIF
+}
+
+/// DMA_MEM2MEM example: channel 3 copies CPAR -> CMAR and sets TC3.
+#[test]
+fn evt_dma_mem2mem_copies_bytes() {
+    let mut m = Machine::with_mem_size(KERNEL, 1 << 20).unwrap();
+    m.set_board(EVT_BOARD).unwrap();
+    let src = 0x2000_1000u32;
+    let dst = 0x2000_2000u32;
+    m.mem_write_bytes(src, b"WEAS");
+
+    let ch3 = 0x4002_0030u32; // DMA1_Channel3
+    m.mem_write_u32(ch3 + 0x08, src);
+    m.mem_write_u32(ch3 + 0x0C, dst);
+    m.mem_write_u32(ch3 + 0x04, 4);
+    let ccr = (1 << 14) | (1 << 7) | (1 << 6) | 1; // MEM2MEM | MINC | PINC | EN
+    m.mem_write_u32(ch3, ccr);
+
+    for _ in 0..8 {
+        m.chip_tick();
+    }
+    assert_eq!(m.mem_read_bytes(dst, 4), b"WEAS".to_vec());
+    assert_ne!(m.mem_read_u32(0x4002_0000) & (1 << 9), 0); // DMA1_ISR.TC3
 }

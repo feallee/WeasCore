@@ -5,7 +5,7 @@
 --
 -- This file is purely the ISA declaration + instruction table.  Everything
 -- else (the arithmetic/bit/FP helpers, the `insn` validator, and the whole
--- decode/step/disasm engine) lives in the shared module `core/core.lua`
+-- decode/step/disasm engine) lives in the shared module `cores/core.lua`
 -- (loaded with `require("core")`; see `sim/src/helpers.rs`).  `isa{...}`
 -- declares this ISA's parameters and installs the `core` helpers; the host then
 -- calls `core.install()` to build the engine from the table below.

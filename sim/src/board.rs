@@ -131,9 +131,9 @@ impl Board {
     }
 
     /// Record a component state decided by a script handler.
-    pub fn set_component_state(&mut self, name: &str, on: bool) {
+    pub     fn   set_component_state(&mut self, name: &str, on: bool) {
         if let Some(i) = self.comp_index(name) {
-            self.state[i] = on;
+              self.state[i] = on;
         }
     }
 

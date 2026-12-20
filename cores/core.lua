@@ -32,7 +32,7 @@ local function factory(xlen)
         return x % 0x100000000, math.floor(x / 0x100000000) % 0x100000000
       end
       return tonumber(bit_band(x, 0xFFFFFFFF)),
-             tonumber(bit_band(bit_rshift(x, 32), 0xFFFFFFFF))
+          tonumber(bit_band(bit_rshift(x, 32), 0xFFFFFFFF))
     end
     local function pack(lo, hi)
       lo, hi = u32(lo), u32(hi)
@@ -47,11 +47,21 @@ local function factory(xlen)
 
     local DU = ffi.new([[union { double d; struct { uint32_t lo, hi; } w; }]])
     local FU = ffi.new([[union { float f; uint32_t u; }]])
-    local function d2bits(x) DU.d = x; return DU.w.lo, DU.w.hi end
-    local function bits2d(lo, hi) DU.w.lo = lo; DU.w.hi = hi; return DU.d end
-    local function f2bits(x) FU.f = x; return FU.u end
-    local function bits2f(w) FU.u = w; return FU.f end
-    local function f32(x) FU.f = x; return FU.f end
+    local function d2bits(x)
+      DU.d = x; return DU.w.lo, DU.w.hi
+    end
+    local function bits2d(lo, hi)
+      DU.w.lo = lo; DU.w.hi = hi; return DU.d
+    end
+    local function f2bits(x)
+      FU.f = x; return FU.u
+    end
+    local function bits2f(w)
+      FU.u = w; return FU.f
+    end
+    local function f32(x)
+      FU.f = x; return FU.f
+    end
 
     local function mul32(a, b)
       local a0, a1 = a % 0x10000, math.floor(a / 0x10000)
@@ -59,8 +69,8 @@ local function factory(xlen)
       local p00, p01, p10, p11 = a0 * b0, a0 * b1, a1 * b0, a1 * b1
       local mid = math.floor(p00 / 0x10000) + (p01 % 0x10000) + (p10 % 0x10000)
       return u32((p00 % 0x10000) + (mid % 0x10000) * 0x10000),
-             u32(p11 + math.floor(p01 / 0x10000) + math.floor(p10 / 0x10000)
-               + math.floor(mid / 0x10000))
+          u32(p11 + math.floor(p01 / 0x10000) + math.floor(p10 / 0x10000)
+            + math.floor(mid / 0x10000))
     end
     local function band(a, b)
       local al, ah = words(a); local bl, bh = words(b)
@@ -192,9 +202,16 @@ local function factory(xlen)
     local function norm(v) return v end
     local function sext32(v) return sext(v, 32) end
 
-    local bits = { pack = pack, lohi = lohi, low32 = low32,
-      f2bits = f2bits, bits2f = bits2f, d2bits = d2bits, bits2d = bits2d,
-      round_s = f32 }
+    local bits = {
+      pack = pack,
+      lohi = lohi,
+      low32 = low32,
+      f2bits = f2bits,
+      bits2f = bits2f,
+      d2bits = d2bits,
+      bits2d = bits2d,
+      round_s = f32
+    }
 
     local function rd(i)
       if i == 0 then return 0 end
@@ -207,7 +224,9 @@ local function factory(xlen)
     end
     local function frd(i) return FR:read(i) end
     local function fwr(i, v) FR:write(i, v) end
-    local function fsign(x) local _, hi = d2bits(x); return hi >= 0x80000000 end
+    local function fsign(x)
+      local _, hi = d2bits(x); return hi >= 0x80000000
+    end
 
     local function csr_read(n)
       local lo, hi = Csr:words64(n)
@@ -254,8 +273,11 @@ local function factory(xlen)
     local function amo(f, width, op)
       local addr = rd(f.xs1)
       local old
-      if width == 8 then local lo, hi = Mem:words64(addr); old = pack(lo, hi)
-      else old = Mem:read(width, addr) end
+      if width == 8 then
+        local lo, hi = Mem:words64(addr); old = pack(lo, hi)
+      else
+        old = Mem:read(width, addr)
+      end
       local a, b = old, rd(f.xs2)
       if width == 4 then a, b = sext(old, 32), sext32(b) end
       local new = op(a, b)
@@ -266,13 +288,18 @@ local function factory(xlen)
     local function lr(f, width)
       local addr = rd(f.xs1); reservation = addr
       local v
-      if width == 8 then local lo, hi = Mem:words64(addr); v = pack(lo, hi)
-      else v = sext(Mem:read(width, addr), 32) end
+      if width == 8 then
+        local lo, hi = Mem:words64(addr); v = pack(lo, hi)
+      else
+        v = sext(Mem:read(width, addr), 32)
+      end
       wr(f.xd, v)
     end
     local function sc(f, width)
       local addr = rd(f.xs1)
-      if reservation ~= addr then wr(f.xd, 1); return end
+      if reservation ~= addr then
+        wr(f.xd, 1); return
+      end
       store_mem(width, addr, rd(f.xs2)); reservation = nil; wr(f.xd, 0)
     end
 
@@ -354,38 +381,111 @@ local function factory(xlen)
     local function core_mem_words64(a) return Mem:words64(a) end
 
     return {
-      getpc = core_getpc, setpc = core_setpc, raise = core_raise,
-      mret = core_mret, wfi = core_wfi, legacy = legacy,
-      mem_read = core_mem_read, mem_write = core_mem_write,
-      mem_write64 = core_mem_write64, mem_words64 = core_mem_words64,
-      B = B, M32 = M32,
-      bit_band = bit_band, bit_bor = bit_bor, bit_bxor = bit_bxor, bit_bnot = bit_bnot,
-      bit_lshift = bit_lshift, bit_rshift = bit_rshift,
-      u32 = u32, words = words, pack = pack, low32 = low32, lohi = lohi, tonum = tonum,
-      d2bits = d2bits, bits2d = bits2d, f2bits = f2bits, bits2f = bits2f, f32 = f32,
-      mul32 = mul32, band = band, bor = bor, bxor = bxor, bnot = bnot,
-      BADD = BADD, BSUB = BSUB, lshift = lshift, rshift = rshift, sra = sra,
-      sext = sext, signed = signed, ult = ult,
-      SLT = SLT, ULT = ULT, SRA = SRA, SEXT = SEXT,
-      mul = mul, mul128 = mul128, mulhu = mulhu, mulh = mulh, mulhsu = mulhsu,
-      BAND = BAND, BOR = BOR, BXOR = BXOR, BNOT = BNOT, LSHIFT = LSHIFT, RSHIFT = RSHIFT,
-      MIN64 = MIN64, idiv = idiv, idivu = idivu, irem = irem, iremu = iremu,
-      norm = norm, sext32 = sext32, bits = bits,
-      rd = rd, wr = wr, frd = frd, fwr = fwr, fsign = fsign,
-      csr_read = csr_read, csr_write = csr_write, store_mem = store_mem,
-      link_value = link_value, auipc_value = auipc_value, jal_target = jal_target,
-      jalr_target = jalr_target, next_pc = next_pc, br = br,
-      amo = amo, lr = lr, sc = sc,
-      fmvxw = fmvxw, fmvxd = fmvxd, fmvwx = fmvwx, fmvdx = fmvdx,
-      I32MIN = I32MIN, I32MAX = I32MAX, U32MAX = U32MAX, I64MAX = I64MAX, TWO63 = TWO63,
-      rne = rne, cvt_w = cvt_w, cvt_wu = cvt_wu, cvt_l = cvt_l, cvt_lu = cvt_lu,
-      fclassbits = fclassbits, fclassd = fclassd, fclasss = fclasss,
+      getpc = core_getpc,
+      setpc = core_setpc,
+      raise = core_raise,
+      mret = core_mret,
+      wfi = core_wfi,
+      legacy = legacy,
+      mem_read = core_mem_read,
+      mem_write = core_mem_write,
+      mem_write64 = core_mem_write64,
+      mem_words64 = core_mem_words64,
+      B = B,
+      M32 = M32,
+      bit_band = bit_band,
+      bit_bor = bit_bor,
+      bit_bxor = bit_bxor,
+      bit_bnot = bit_bnot,
+      bit_lshift = bit_lshift,
+      bit_rshift = bit_rshift,
+      u32 = u32,
+      words = words,
+      pack = pack,
+      low32 = low32,
+      lohi = lohi,
+      tonum = tonum,
+      d2bits = d2bits,
+      bits2d = bits2d,
+      f2bits = f2bits,
+      bits2f = bits2f,
+      f32 = f32,
+      mul32 = mul32,
+      band = band,
+      bor = bor,
+      bxor = bxor,
+      bnot = bnot,
+      BADD = BADD,
+      BSUB = BSUB,
+      lshift = lshift,
+      rshift = rshift,
+      sra = sra,
+      sext = sext,
+      signed = signed,
+      ult = ult,
+      SLT = SLT,
+      ULT = ULT,
+      SRA = SRA,
+      SEXT = SEXT,
+      mul = mul,
+      mul128 = mul128,
+      mulhu = mulhu,
+      mulh = mulh,
+      mulhsu = mulhsu,
+      BAND = BAND,
+      BOR = BOR,
+      BXOR = BXOR,
+      BNOT = BNOT,
+      LSHIFT = LSHIFT,
+      RSHIFT = RSHIFT,
+      MIN64 = MIN64,
+      idiv = idiv,
+      idivu = idivu,
+      irem = irem,
+      iremu = iremu,
+      norm = norm,
+      sext32 = sext32,
+      bits = bits,
+      rd = rd,
+      wr = wr,
+      frd = frd,
+      fwr = fwr,
+      fsign = fsign,
+      csr_read = csr_read,
+      csr_write = csr_write,
+      store_mem = store_mem,
+      link_value = link_value,
+      auipc_value = auipc_value,
+      jal_target = jal_target,
+      jalr_target = jalr_target,
+      next_pc = next_pc,
+      br = br,
+      amo = amo,
+      lr = lr,
+      sc = sc,
+      fmvxw = fmvxw,
+      fmvxd = fmvxd,
+      fmvwx = fmvwx,
+      fmvdx = fmvdx,
+      I32MIN = I32MIN,
+      I32MAX = I32MAX,
+      U32MAX = U32MAX,
+      I64MAX = I64MAX,
+      TWO63 = TWO63,
+      rne = rne,
+      cvt_w = cvt_w,
+      cvt_wu = cvt_wu,
+      cvt_l = cvt_l,
+      cvt_lu = cvt_lu,
+      fclassbits = fclassbits,
+      fclassd = fclassd,
+      fclasss = fclasss,
     }
   else
     local function ub(x) return x >= 0 and x or x + 0x100000000 end
     local band, bor, bxor = function(a, b, ...) return ub(bit.band(a, b, ...)) end,
-                           function(a, b, ...) return ub(bit.bor(a, b, ...)) end,
-                           function(a, b, ...) return ub(bit.bxor(a, b, ...)) end
+        function(a, b, ...) return ub(bit.bor(a, b, ...)) end,
+        function(a, b, ...) return ub(bit.bxor(a, b, ...)) end
     local bnot = function(a) return ub(bit.bnot(a)) end
     local lshift = function(a, n) return ub(bit.lshift(a, n)) end
     local rshift = function(a, n) return ub(bit.rshift(a, n)) end
@@ -396,7 +496,11 @@ local function factory(xlen)
     local MASK = 0xFFFFFFFF
     local SIGN = 0x80000000
 
-    local function rd(i) if i == 0 then return 0 end local lo = X:read(i) return lo end
+    local function rd(i)
+      if i == 0 then return 0 end
+      local lo = X:read(i)
+      return lo
+    end
     local function wr(i, v) X:write(i, band(v, MASK)) end
 
     local function sext(v, bits)
@@ -449,14 +553,20 @@ local function factory(xlen)
       if sa == -0x80000000 and sb == -1 then return 0x80000000 end
       return band(idivq(sa, sb), MASK)
     end
-    local function idivu(a, b) if b == 0 then return MASK end return math.floor(a / b) end
+    local function idivu(a, b)
+      if b == 0 then return MASK end
+      return math.floor(a / b)
+    end
     local function irem(a, b)
       if b == 0 then return a end
       local sa, sb = signed(a), signed(b)
       if sa == -0x80000000 and sb == -1 then return 0 end
       return band(sa - mul32(idivq(sa, sb), sb), MASK)
     end
-    local function iremu(a, b) if b == 0 then return a end return a % b end
+    local function iremu(a, b)
+      if b == 0 then return a end
+      return a % b
+    end
 
     local function br(f, cond)
       if cond then set_pc(band(pc + f.imm, MASK)) else set_pc(band(pc + 4, MASK)) end
@@ -470,15 +580,24 @@ local function factory(xlen)
       local old = Mem:read(4, a)
       local v = rd(f.xs2)
       local new
-      if     op == "add"  then new = band(old + v, MASK)
-      elseif op == "xor"  then new = bxor(old, v)
-      elseif op == "and"  then new = band(old, v)
-      elseif op == "or"   then new = bor(old, v)
-      elseif op == "swap" then new = v
-      elseif op == "min"  then new = signed(old) < signed(v) and old or v
-      elseif op == "max"  then new = signed(old) > signed(v) and old or v
-      elseif op == "minu" then new = old < v and old or v
-      elseif op == "maxu" then new = old > v and old or v
+      if op == "add" then
+        new = band(old + v, MASK)
+      elseif op == "xor" then
+        new = bxor(old, v)
+      elseif op == "and" then
+        new = band(old, v)
+      elseif op == "or" then
+        new = bor(old, v)
+      elseif op == "swap" then
+        new = v
+      elseif op == "min" then
+        new = signed(old) < signed(v) and old or v
+      elseif op == "max" then
+        new = signed(old) > signed(v) and old or v
+      elseif op == "minu" then
+        new = old < v and old or v
+      elseif op == "maxu" then
+        new = old > v and old or v
       end
       Mem:write(4, a, new)
       wr(f.xd, old)
@@ -493,8 +612,11 @@ local function factory(xlen)
     local function sc(f)
       local a = rd(f.xs1)
       if band(a, 3) ~= 0 then raise(6) end
-      if lr_addr == a then Mem:write(4, a, rd(f.xs2)); wr(f.xd, 0)
-      else wr(f.xd, 1) end
+      if lr_addr == a then
+        Mem:write(4, a, rd(f.xs2)); wr(f.xd, 0)
+      else
+        wr(f.xd, 1)
+      end
       lr_addr = nil
     end
 
@@ -510,19 +632,49 @@ local function factory(xlen)
     local function core_mem_write(w, a, v) Mem:write(w, a, v) end
 
     return {
-      ub = ub, band = band, bor = bor, bxor = bxor, bnot = bnot,
-      getpc = core_getpc, setpc = core_setpc, raise = core_raise,
-      mret = core_mret, wfi = core_wfi, legacy = legacy,
-      csr_read = core_csr_read, csr_write = core_csr_write,
-      mem_read = core_mem_read, mem_write = core_mem_write,
-      lshift = lshift, rshift = rshift,
-      BAND = BAND, BOR = BOR, BXOR = BXOR, BNOT = BNOT,
-      LSHIFT = LSHIFT, RSHIFT = RSHIFT,
-      MASK = MASK, SIGN = SIGN,
-      rd = rd, wr = wr, sext = sext, signed = signed, sra = sra,
-      mul32 = mul32, mulhu = mulhu, mulh = mulh, mulhsu = mulhsu,
-      idivq = idivq, idiv = idiv, idivu = idivu, irem = irem, iremu = iremu,
-      br = br, amo = amo, lr = lr, sc = sc,
+      ub = ub,
+      band = band,
+      bor = bor,
+      bxor = bxor,
+      bnot = bnot,
+      getpc = core_getpc,
+      setpc = core_setpc,
+      raise = core_raise,
+      mret = core_mret,
+      wfi = core_wfi,
+      legacy = legacy,
+      csr_read = core_csr_read,
+      csr_write = core_csr_write,
+      mem_read = core_mem_read,
+      mem_write = core_mem_write,
+      lshift = lshift,
+      rshift = rshift,
+      BAND = BAND,
+      BOR = BOR,
+      BXOR = BXOR,
+      BNOT = BNOT,
+      LSHIFT = LSHIFT,
+      RSHIFT = RSHIFT,
+      MASK = MASK,
+      SIGN = SIGN,
+      rd = rd,
+      wr = wr,
+      sext = sext,
+      signed = signed,
+      sra = sra,
+      mul32 = mul32,
+      mulhu = mulhu,
+      mulh = mulh,
+      mulhsu = mulhsu,
+      idivq = idivq,
+      idiv = idiv,
+      idivu = idivu,
+      irem = irem,
+      iremu = iremu,
+      br = br,
+      amo = amo,
+      lr = lr,
+      sc = sc,
     }
   end
 end
@@ -538,334 +690,356 @@ end
 -- RV32 and RV64 keep separate engine bodies because their number semantics
 -- (unsigned doubles vs FFI int64) require different bit operations.
 -- ============================================================================
-local state = nil  -- set by isa(): { xlen, core, insns, seen_name, seen_enc }
+local state = nil -- set by isa(): { xlen, core, insns, seen_name, seen_enc }
 
 local function new_insn(st)
   if st.xlen == 64 then
     return function(t)
-    local insns, seen_name, seen_enc, core = st.insns, st.seen_name, st.seen_enc, st.core
-  local name = t.name
-  assert(type(name) == "string" and name ~= "", "insn: missing name")
-  assert(not seen_name[name], "duplicate insn name: " .. name)
-  assert(type(t.asm) == "string" and t.asm ~= "", name .. ": missing asm")
-  assert(type(t.exec) == "function", name .. ": exec must be a function")
-  local len = t.len or 32
-  assert(len == 16 or len == 32, name .. ": len must be 16 or 32")
-  local hi_mask = 2 ^ len - 1
-  assert(t.match and t.mask, name .. ": missing match/mask")
-  assert(t.match >= 0 and t.match <= hi_mask, name .. ": match out of range")
-  assert(t.mask >= 0 and t.mask <= hi_mask, name .. ": mask out of range")
-  assert(core.bit_band(t.match, core.bit_bnot(t.mask)) % 0x100000000 == 0,
-    name .. ": match has bits outside mask")
-  local enc_key = tostring(len) .. ":" .. string.format("%X/%X", t.match, t.mask)
-  assert(not seen_enc[enc_key], "duplicate encoding: " .. name)
-  seen_enc[enc_key] = name
-  if t.vars then
-    for fname, spec in pairs(t.vars) do
-      local segs = type(spec[1]) == "table" and spec or { spec }
-      for _, sg in ipairs(segs) do
-        assert(type(sg) == "table" and #sg >= 2, name .. "." .. fname .. ": bad segment")
-        assert(sg[1] >= sg[2] and sg[1] <= len - 1 and sg[2] >= 0,
-          name .. "." .. fname .. ": bit range out of bounds")
+      local insns, seen_name, seen_enc, core = st.insns, st.seen_name, st.seen_enc, st.core
+      local name = t.name
+      assert(type(name) == "string" and name ~= "", "insn: missing name")
+      assert(not seen_name[name], "duplicate insn name: " .. name)
+      assert(type(t.asm) == "string" and t.asm ~= "", name .. ": missing asm")
+      assert(type(t.exec) == "function", name .. ": exec must be a function")
+      local len = t.len or 32
+      assert(len == 16 or len == 32, name .. ": len must be 16 or 32")
+      local hi_mask = 2 ^ len - 1
+      assert(t.match and t.mask, name .. ": missing match/mask")
+      assert(t.match >= 0 and t.match <= hi_mask, name .. ": match out of range")
+      assert(t.mask >= 0 and t.mask <= hi_mask, name .. ": mask out of range")
+      assert(core.bit_band(t.match, core.bit_bnot(t.mask)) % 0x100000000 == 0,
+        name .. ": match has bits outside mask")
+      local enc_key = tostring(len) .. ":" .. string.format("%X/%X", t.match, t.mask)
+      assert(not seen_enc[enc_key], "duplicate encoding: " .. name)
+      seen_enc[enc_key] = name
+      if t.vars then
+        for fname, spec in pairs(t.vars) do
+          local segs = type(spec[1]) == "table" and spec or { spec }
+          for _, sg in ipairs(segs) do
+            assert(type(sg) == "table" and #sg >= 2, name .. "." .. fname .. ": bad segment")
+            assert(sg[1] >= sg[2] and sg[1] <= len - 1 and sg[2] >= 0,
+              name .. "." .. fname .. ": bit range out of bounds")
+          end
+        end
       end
+      seen_name[name] = true
+      insns[#insns + 1] = t
     end
-  end
-  seen_name[name] = true
-  insns[#insns + 1] = t
-end
   else
     return function(t)
-    local insns, seen_name, seen_enc, core = st.insns, st.seen_name, st.seen_enc, st.core
-  local name = t.name
-  assert(type(name) == "string" and name ~= "", "insn: missing name")
-  assert(not seen_name[name], "duplicate insn name: " .. name)
-  assert(type(t.asm) == "string" and t.asm ~= "", name .. ": missing asm")
-  assert(type(t.exec) == "function", name .. ": exec must be a function")
-  local len = t.len or 32
-  assert(len == 16 or len == 32, name .. ": len must be 16 or 32")
-  local hi_mask = 2 ^ len - 1
-  assert(t.match and t.mask, name .. ": missing match/mask")
-  assert(core.band(t.match, hi_mask) == t.match, name .. ": match out of range")
-  assert(core.band(t.mask, hi_mask) == t.mask, name .. ": mask out of range")
-  assert(core.band(core.band(t.match, core.bnot(t.mask)), hi_mask) == 0,
-    name .. ": match has bits outside mask")
-  local enc_key = tostring(len) .. ":" .. string.format("%X/%X", t.match, t.mask)
-  assert(not seen_enc[enc_key], "duplicate encoding: " .. name)
-  seen_enc[enc_key] = name
-  if t.vars then
-    for fname, spec in pairs(t.vars) do
-      local segs = type(spec[1]) == "table" and spec or { spec }
-      for _, sg in ipairs(segs) do
-        assert(type(sg) == "table" and #sg >= 2, name .. "." .. fname .. ": bad segment")
-        assert(sg[1] >= sg[2] and sg[1] <= len - 1 and sg[2] >= 0,
-          name .. "." .. fname .. ": bit range out of bounds")
+      local insns, seen_name, seen_enc, core = st.insns, st.seen_name, st.seen_enc, st.core
+      local name = t.name
+      assert(type(name) == "string" and name ~= "", "insn: missing name")
+      assert(not seen_name[name], "duplicate insn name: " .. name)
+      assert(type(t.asm) == "string" and t.asm ~= "", name .. ": missing asm")
+      assert(type(t.exec) == "function", name .. ": exec must be a function")
+      local len = t.len or 32
+      assert(len == 16 or len == 32, name .. ": len must be 16 or 32")
+      local hi_mask = 2 ^ len - 1
+      assert(t.match and t.mask, name .. ": missing match/mask")
+      assert(core.band(t.match, hi_mask) == t.match, name .. ": match out of range")
+      assert(core.band(t.mask, hi_mask) == t.mask, name .. ": mask out of range")
+      assert(core.band(core.band(t.match, core.bnot(t.mask)), hi_mask) == 0,
+        name .. ": match has bits outside mask")
+      local enc_key = tostring(len) .. ":" .. string.format("%X/%X", t.match, t.mask)
+      assert(not seen_enc[enc_key], "duplicate encoding: " .. name)
+      seen_enc[enc_key] = name
+      if t.vars then
+        for fname, spec in pairs(t.vars) do
+          local segs = type(spec[1]) == "table" and spec or { spec }
+          for _, sg in ipairs(segs) do
+            assert(type(sg) == "table" and #sg >= 2, name .. "." .. fname .. ": bad segment")
+            assert(sg[1] >= sg[2] and sg[1] <= len - 1 and sg[2] >= 0,
+              name .. "." .. fname .. ": bit range out of bounds")
+          end
+        end
       end
+      seen_name[name] = true
+      insns[#insns + 1] = t
     end
-  end
-  seen_name[name] = true
-  insns[#insns + 1] = t
-end
   end
 end
 
 local function build_engine32(insns, core)
   local by16, by32 = {}, {}
-for i = 1, #insns do
-  local t = insns[i]
-  local len, match = t.len or 32, t.match
-  if len == 16 then
-    local key = core.band(match, 3) * 8 + core.band(core.rshift(match, 13), 7)
-    by16[key] = by16[key] or {}
-    by16[key][#by16[key] + 1] = t
-  else
-    local key = core.band(match, 0x7F)
-    by32[key] = by32[key] or {}
-    by32[key][#by32[key] + 1] = t
-  end
-end
-
-local fields_cache = {}
-local function compile(vars)
-  local out = {}
-  if not vars then return out end
-  for name, spec in pairs(vars) do
-    local segs, extra
-    if type(spec[1]) == "table" then segs, extra = spec, spec
-    else segs, extra = { spec }, spec end
-    local list, total = {}, 0
-    for i = 1, #segs do
-      list[i] = segs[i]
-      total = total + (segs[i][1] - segs[i][2] + 1)
-    end
-    out[#out + 1] = { name = name, segs = list, width = total,
-      signed = extra.signed == true, shift = extra.shift, add = extra.add }
-  end
-  return out
-end
--- Compile each insn's vars once into a private field table.
-for i = 1, #insns do
-  local t = insns[i]
-  t._fields = compile(t.vars)
-  t._f = {}
-end
-
-local function decode(ins, word)
-  local f = ins._f
-  local w = word % 0x100000000
-  local defs = ins._fields
-  for i = 1, #defs do
-    local d = defs[i]
-    local segs = d.segs
-    local v, n = 0, #segs
-    if n == 1 then
-      local s = segs[1]
-      v = core.band(core.rshift(w, s[2]), core.lshift(1, s[1] - s[2] + 1) - 1)
+  for i = 1, #insns do
+    local t = insns[i]
+    local len, match = t.len or 32, t.match
+    if len == 16 then
+      local key = core.band(match, 3) * 8 + core.band(core.rshift(match, 13), 7)
+      by16[key] = by16[key] or {}
+      by16[key][#by16[key] + 1] = t
     else
-      for j = 1, n do
-        local s = segs[j]
-        local width = s[1] - s[2] + 1
-        v = core.bor(core.lshift(v, width), core.band(core.rshift(w, s[2]), core.lshift(1, width) - 1))
+      local key = core.band(match, 0x7F)
+      by32[key] = by32[key] or {}
+      by32[key][#by32[key] + 1] = t
+    end
+  end
+
+  local fields_cache = {}
+  local function compile(vars)
+    local out = {}
+    if not vars then return out end
+    for name, spec in pairs(vars) do
+      local segs, extra
+      if type(spec[1]) == "table" then
+        segs, extra = spec, spec
+      else
+        segs, extra = { spec }, spec
+      end
+      local list, total = {}, 0
+      for i = 1, #segs do
+        list[i] = segs[i]
+        total = total + (segs[i][1] - segs[i][2] + 1)
+      end
+      out[#out + 1] = {
+        name = name,
+        segs = list,
+        width = total,
+        signed = extra.signed == true,
+        shift = extra.shift,
+        add = extra.add
+      }
+    end
+    return out
+  end
+  -- Compile each insn's vars once into a private field table.
+  for i = 1, #insns do
+    local t = insns[i]
+    t._fields = compile(t.vars)
+    t._f = {}
+  end
+
+  local function decode(ins, word)
+    local f = ins._f
+    local w = word % 0x100000000
+    local defs = ins._fields
+    for i = 1, #defs do
+      local d = defs[i]
+      local segs = d.segs
+      local v, n = 0, #segs
+      if n == 1 then
+        local s = segs[1]
+        v = core.band(core.rshift(w, s[2]), core.lshift(1, s[1] - s[2] + 1) - 1)
+      else
+        for j = 1, n do
+          local s = segs[j]
+          local width = s[1] - s[2] + 1
+          v = core.bor(core.lshift(v, width), core.band(core.rshift(w, s[2]), core.lshift(1, width) - 1))
+        end
+      end
+      if d.signed then v = core.sext(v, d.width) end
+      if d.shift then v = core.lshift(v, d.shift) end
+      if d.add then v = v + d.add end
+      f[d.name] = v
+    end
+    return f
+  end
+
+  local function step()
+    local word, len = Mem:fetch(pc)
+    local list, w
+    if len == 2 then
+      w = core.band(word, 0xFFFF)
+      list = by16[core.band(w, 3) * 8 + core.band(core.rshift(w, 13), 7)]
+    else
+      w = word
+      list = by32[core.band(word, 0x7F)]
+    end
+    if list then
+      for i = 1, #list do
+        local ins = list[i]
+        if core.band(w, ins.mask) == ins.match then
+          ins.exec(decode(ins, w))
+          if not ins.jumps then set_pc(core.band(pc + len, core.MASK)) end
+          return
+        end
       end
     end
-    if d.signed then v = core.sext(v, d.width) end
-    if d.shift then v = core.lshift(v, d.shift) end
-    if d.add then v = v + d.add end
-    f[d.name] = v
+    raise(2)
   end
-  return f
-end
 
-local function step()
-  local word, len = Mem:fetch(pc)
-  local list, w
-  if len == 2 then
-    w = core.band(word, 0xFFFF)
-    list = by16[core.band(w, 3) * 8 + core.band(core.rshift(w, 13), 7)]
-  else
-    w = word
-    list = by32[core.band(word, 0x7F)]
+  local function isa_count() return #insns end
+  local function isa_has(name)
+    for i = 1, #insns do if insns[i].name == name then return true end end
+    return false
   end
-  if list then
+
+  local function disasm(word, lent)
+    local is16 = lent == 2 or lent == 16
+    if not lent then is16 = core.band(word, 3) ~= 3 end
+    local list, w
+    if is16 then
+      w = core.band(word, 0xFFFF)
+      list = by16[core.band(w, 3) * 8 + core.band(core.rshift(w, 13), 7)]
+    else
+      w = word
+      list = by32[core.band(word, 0x7F)]
+    end
+    if not list then return nil end
     for i = 1, #list do
       local ins = list[i]
       if core.band(w, ins.mask) == ins.match then
-        ins.exec(decode(ins, w))
-        if not ins.jumps then set_pc(core.band(pc + len, core.MASK)) end
-        return
+        local f = decode(ins, w)
+        local defs = {}
+        for j = 1, #ins._fields do
+          local d = ins._fields[j]; defs[d.name] = d
+        end
+        local text = string.gsub(ins.asm, "%%(%a%w*)", function(spec)
+          local fpreg = spec:sub(1, 1) == "f"
+          local name = fpreg and spec:sub(2) or spec
+          local v = f[name]
+          if v == nil then return "?" end
+          if name:sub(1, 1) == "x" then return (fpreg and "f" or "x") .. tostring(v) end
+          if defs[name] and defs[name].signed then return tostring(core.signed(v)) end
+          return tostring(v)
+        end)
+        return text
       end
     end
+    return nil
   end
-  raise(2)
-end
-
-local function isa_count() return #insns end
-local function isa_has(name)
-  for i = 1, #insns do if insns[i].name == name then return true end end
-  return false
-end
-
-local function disasm(word, lent)
-  local is16 = lent == 2 or lent == 16
-  if not lent then is16 = core.band(word, 3) ~= 3 end
-  local list, w
-  if is16 then
-    w = core.band(word, 0xFFFF)
-    list = by16[core.band(w, 3) * 8 + core.band(core.rshift(w, 13), 7)]
-  else
-    w = word
-    list = by32[core.band(word, 0x7F)]
-  end
-  if not list then return nil end
-  for i = 1, #list do
-    local ins = list[i]
-    if core.band(w, ins.mask) == ins.match then
-      local f = decode(ins, w)
-      local defs = {}
-      for j = 1, #ins._fields do local d = ins._fields[j]; defs[d.name] = d end
-      local text = string.gsub(ins.asm, "%%(%a%w*)", function(spec)
-        local fpreg = spec:sub(1, 1) == "f"
-        local name = fpreg and spec:sub(2) or spec
-        local v = f[name]
-        if v == nil then return "?" end
-        if name:sub(1, 1) == "x" then return (fpreg and "f" or "x") .. tostring(v) end
-        if defs[name] and defs[name].signed then return tostring(core.signed(v)) end
-        return tostring(v)
-      end)
-      return text
-    end
-  end
-  return nil
-end
   return step, isa_count, isa_has, disasm
 end
 
 local function build_engine64(insns, core)
   local by16, by32 = {}, {}
-for i = 1, #insns do
-  local t = insns[i]
-  local len, match = t.len or 32, t.match
-  if len == 16 then
-    local key = core.bit_band(match, 3) * 8 + core.bit_band(core.bit_rshift(match, 13), 7)
-    by16[key] = by16[key] or {}
-    by16[key][#by16[key] + 1] = t
-  else
-    local key = core.bit_band(match, 0x7F)
-    by32[key] = by32[key] or {}
-    by32[key][#by32[key] + 1] = t
-  end
-end
-
-local function compile(vars)
-  local out = {}
-  if not vars then return out end
-  for name, spec in pairs(vars) do
-    local segs, extra
-    if type(spec[1]) == "table" then segs, extra = spec, spec
-    else segs, extra = { spec }, spec end
-    local list, total = {}, 0
-    for i = 1, #segs do
-      list[i] = segs[i]
-      total = total + (segs[i][1] - segs[i][2] + 1)
-    end
-    out[#out + 1] = { name = name, segs = list, width = total,
-      signed = extra.signed == true, shift = extra.shift, add = extra.add }
-  end
-  return out
-end
-for i = 1, #insns do
-  local t = insns[i]
-  t._fields = compile(t.vars)
-  t._f = {}
-end
-
-local function decode(ins, word)
-  local f = ins._f
-  local w = word % 0x100000000
-  local defs = ins._fields
-  for i = 1, #defs do
-    local d = defs[i]; local segs = d.segs
-    local v, n = 0, #segs
-    if n == 1 then
-      local s = segs[1]; local width = s[1] - s[2] + 1
-      v = core.bit_band(math.floor(w / (2 ^ s[2])), 2 ^ width - 1)
+  for i = 1, #insns do
+    local t = insns[i]
+    local len, match = t.len or 32, t.match
+    if len == 16 then
+      local key = core.bit_band(match, 3) * 8 + core.bit_band(core.bit_rshift(match, 13), 7)
+      by16[key] = by16[key] or {}
+      by16[key][#by16[key] + 1] = t
     else
-      for j = 1, n do
-        local s = segs[j]; local width = s[1] - s[2] + 1
-        v = v * (2 ^ width) + core.bit_band(math.floor(w / (2 ^ s[2])), 2 ^ width - 1)
+      local key = core.bit_band(match, 0x7F)
+      by32[key] = by32[key] or {}
+      by32[key][#by32[key] + 1] = t
+    end
+  end
+
+  local function compile(vars)
+    local out = {}
+    if not vars then return out end
+    for name, spec in pairs(vars) do
+      local segs, extra
+      if type(spec[1]) == "table" then
+        segs, extra = spec, spec
+      else
+        segs, extra = { spec }, spec
+      end
+      local list, total = {}, 0
+      for i = 1, #segs do
+        list[i] = segs[i]
+        total = total + (segs[i][1] - segs[i][2] + 1)
+      end
+      out[#out + 1] = {
+        name = name,
+        segs = list,
+        width = total,
+        signed = extra.signed == true,
+        shift = extra.shift,
+        add = extra.add
+      }
+    end
+    return out
+  end
+  for i = 1, #insns do
+    local t = insns[i]
+    t._fields = compile(t.vars)
+    t._f = {}
+  end
+
+  local function decode(ins, word)
+    local f = ins._f
+    local w = word % 0x100000000
+    local defs = ins._fields
+    for i = 1, #defs do
+      local d = defs[i]; local segs = d.segs
+      local v, n = 0, #segs
+      if n == 1 then
+        local s = segs[1]; local width = s[1] - s[2] + 1
+        v = core.bit_band(math.floor(w / (2 ^ s[2])), 2 ^ width - 1)
+      else
+        for j = 1, n do
+          local s = segs[j]; local width = s[1] - s[2] + 1
+          v = v * (2 ^ width) + core.bit_band(math.floor(w / (2 ^ s[2])), 2 ^ width - 1)
+        end
+      end
+      if d.signed then v = core.sext(v, d.width) end
+      if d.shift then v = core.bit_lshift(v, d.shift) end
+      if d.add then v = v + d.add end
+      f[d.name] = v
+    end
+    return f
+  end
+
+  local function step()
+    local word, len = Mem:fetch(pc)
+    local list, w
+    if len == 2 then
+      w = core.bit_band(word, 0xFFFF)
+      list = by16[core.bit_band(w, 3) * 8 + core.bit_band(core.bit_rshift(w, 13), 7)]
+    else
+      w = word
+      list = by32[core.bit_band(word, 0x7F)]
+    end
+    if list then
+      for i = 1, #list do
+        local ins = list[i]
+        if core.bit_band(w, ins.mask) % 0x100000000 == ins.match then
+          ins.exec(decode(ins, w))
+          if not ins.jumps then set_pc(core.next_pc(len)) end
+          return
+        end
       end
     end
-    if d.signed then v = core.sext(v, d.width) end
-    if d.shift then v = core.bit_lshift(v, d.shift) end
-    if d.add then v = v + d.add end
-    f[d.name] = v
+    raise(2)
   end
-  return f
-end
 
-local function step()
-  local word, len = Mem:fetch(pc)
-  local list, w
-  if len == 2 then
-    w = core.bit_band(word, 0xFFFF)
-    list = by16[core.bit_band(w, 3) * 8 + core.bit_band(core.bit_rshift(w, 13), 7)]
-  else
-    w = word
-    list = by32[core.bit_band(word, 0x7F)]
+  local function isa_count() return #insns end
+  local function isa_has(name)
+    for i = 1, #insns do if insns[i].name == name then return true end end
+    return false
   end
-  if list then
+
+  local function disasm(word, lent)
+    local is16 = lent == 2 or lent == 16
+    if not lent then is16 = core.bit_band(word, 3) ~= 3 end
+    local list, w
+    if is16 then
+      w = core.bit_band(word, 0xFFFF)
+      list = by16[core.bit_band(w, 3) * 8 + core.bit_band(core.bit_rshift(w, 13), 7)]
+    else
+      w = word
+      list = by32[core.bit_band(word, 0x7F)]
+    end
+    if not list then return nil end
     for i = 1, #list do
       local ins = list[i]
       if core.bit_band(w, ins.mask) % 0x100000000 == ins.match then
-        ins.exec(decode(ins, w))
-        if not ins.jumps then set_pc(core.next_pc(len)) end
-        return
+        local f = decode(ins, w)
+        local defs = {}
+        for j = 1, #ins._fields do
+          local d = ins._fields[j]; defs[d.name] = d
+        end
+        local text = string.gsub(ins.asm, "%%(%a%w*)", function(spec)
+          local fpreg = spec:sub(1, 1) == "f"
+          local name = fpreg and spec:sub(2) or spec
+          local v = f[name]
+          if v == nil then return "?" end
+          if name:sub(1, 1) == "x" then return (fpreg and "f" or "x") .. tostring(v) end
+          if defs[name] and defs[name].signed then
+            local n = core.signed(v)
+            return tostring(math.floor(n))
+          end
+          return tostring(v)
+        end)
+        return text
       end
     end
+    return nil
   end
-  raise(2)
-end
-
-local function isa_count() return #insns end
-local function isa_has(name)
-  for i = 1, #insns do if insns[i].name == name then return true end end
-  return false
-end
-
-local function disasm(word, lent)
-  local is16 = lent == 2 or lent == 16
-  if not lent then is16 = core.bit_band(word, 3) ~= 3 end
-  local list, w
-  if is16 then
-    w = core.bit_band(word, 0xFFFF)
-    list = by16[core.bit_band(w, 3) * 8 + core.bit_band(core.bit_rshift(w, 13), 7)]
-  else
-    w = word
-    list = by32[core.bit_band(word, 0x7F)]
-  end
-  if not list then return nil end
-  for i = 1, #list do
-    local ins = list[i]
-    if core.bit_band(w, ins.mask) % 0x100000000 == ins.match then
-      local f = decode(ins, w)
-      local defs = {}
-      for j = 1, #ins._fields do local d = ins._fields[j]; defs[d.name] = d end
-      local text = string.gsub(ins.asm, "%%(%a%w*)", function(spec)
-        local fpreg = spec:sub(1, 1) == "f"
-        local name = fpreg and spec:sub(2) or spec
-        local v = f[name]
-        if v == nil then return "?" end
-        if name:sub(1, 1) == "x" then return (fpreg and "f" or "x") .. tostring(v) end
-        if defs[name] and defs[name].signed then
-          local n = core.signed(v)
-          return tostring(math.floor(n))
-        end
-        return tostring(v)
-      end)
-      return text
-    end
-  end
-  return nil
-end
   return step, isa_count, isa_has, disasm
 end
 

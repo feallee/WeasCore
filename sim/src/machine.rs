@@ -1,6 +1,6 @@
 // Copyright (C) weas.top team. All rights reserved.
 
-//! Host-side architectural state + the bridge that embeds `core/rv32imac.lua`.
+//! Host-side architectural state + the bridge that embeds `cores/rv32imac.lua`.
 //!
 //! The Lua kernel owns fetch / decode / execute. This module owns every bit of
 //! architectural state the kernel touches through host-injected globals:
@@ -969,7 +969,7 @@ impl Machine {
                     lua.globals().set("legacy", legacy)?;
                     // The `core` helper object is installed by `require("core").isa{...}`,
                     // which calls this profile primitive first and then builds `core`
-                    // for `xlen` (see `core/core.lua`).
+                    // for `xlen` (see `cores/core.lua`).
                     Ok(())
                 })?,
             )?;
@@ -1831,6 +1831,23 @@ impl Machine {
             .chip
             .as_ref()
             .and_then(|c| c.pending_irq())
+    }
+
+    /// Advance one chip tick without executing an instruction, for peripheral
+    /// regression tests (timer/DMA/EXTI).
+    pub fn chip_tick(&mut self) -> Option<u32> {
+        self.inner
+            .borrow_mut()
+            .chip
+            .as_mut()
+            .and_then(|c| c.tick())
+    }
+
+    /// Clear a PFIC pending bit, for interrupt edge regression tests.
+    pub fn chip_clear_irq(&mut self, irq: u32) {
+        if let Some(chip) = self.inner.borrow_mut().chip.as_mut() {
+            chip.clear_pending(irq);
+        }
     }
 
     pub fn xlen(&self) -> u8 {

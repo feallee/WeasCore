@@ -1,11 +1,11 @@
 // Copyright (C) weas.top team. All rights reserved.
 
-//! Shared instruction-behaviour helpers, provided by `core/core.lua`.
+//! Shared instruction-behaviour helpers, provided by `cores/core.lua`.
 //!
 //! The kernel scripts own the instruction table, the `exec` behaviour functions
 //! and the fetch/decode/step engine, but they no longer define the arithmetic /
 //! bit-twiddling helpers those behaviours call.  Those helpers live in one
-//! shared Lua module, `core/core.lua`, committed alongside the kernels so
+//! shared Lua module, `cores/core.lua`, committed alongside the kernels so
 //! it is visible and editable.
 //!
 //! The module is embedded at compile time with `include_str!` and registered as
@@ -23,7 +23,7 @@
 use mlua::{Lua, Result as LuaResult, Table};
 
 /// Shared ISA core module; registered so `require("core")` resolves to it.
-const CORE: &str = include_str!("../../core/core.lua");
+const CORE: &str = include_str!("../../cores/core.lua");
 
 /// Evaluate `core.lua` once and register it as `package.loaded.core` so
 /// ISA scripts can `require("core").isa{...}` without any filesystem access.

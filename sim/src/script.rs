@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::Path;
 use std::rc::Rc;
 
-use mlua::{Function, Lua, Table};
+use mlua::{Function, Lua, Table, Value};
 
 use crate::defs::{BoardDef, ChipDef};
 
@@ -37,12 +37,14 @@ pub struct ScriptHost {
     event_q: Rc<RefCell<Vec<(String, i64, i64)>>>,
     _chip_behavior: Option<Table>,
     _board_behavior: Option<Table>,
+    _device_behavior: Option<Table>,
 }
 
 impl ScriptHost {
     pub fn new(
         chip_path: &Path,
         board_path: &Path,
+        device_path: Option<&Path>,
         chip_def: &ChipDef,
         board_def: &BoardDef,
     ) -> Result<Self, String> {
@@ -100,8 +102,28 @@ impl ScriptHost {
 
         let chip_table = crate::defs::load_table(&lua, chip_path)?;
         let board_table = crate::defs::load_table(&lua, board_path)?;
+        let device_table = device_path
+            .map(|p| crate::defs::load_table(&lua, p))
+            .transpose()?;
         let chip_behavior: Option<Table> = chip_table.get("behavior").ok();
-        let board_behavior: Option<Table> = board_table.get("behavior").ok();
+        let mut board_behavior: Option<Table> = board_table.get("behavior").ok();
+        let device_behavior: Option<Table> = device_table
+            .as_ref()
+            .and_then(|t| t.get("behavior").ok());
+        if let Some(device) = &device_behavior {
+            let merged = lua.create_table().map_err(|e| e.to_string())?;
+            if let Some(board) = &board_behavior {
+                for pair in board.clone().pairs::<Value, Value>() {
+                    let (k, v) = pair.map_err(|e| e.to_string())?;
+                    merged.set(k, v).map_err(|e| e.to_string())?;
+                }
+            }
+            for pair in device.clone().pairs::<Value, Value>() {
+                let (k, v) = pair.map_err(|e| e.to_string())?;
+                merged.set(k, v).map_err(|e| e.to_string())?;
+            }
+            board_behavior = Some(merged);
+        }
 
         let mut peri_behaviors = HashMap::new();
         let mut dev_states = HashMap::new();
@@ -218,6 +240,7 @@ impl ScriptHost {
             event_q,
             _chip_behavior: chip_behavior,
             _board_behavior: board_behavior,
+            _device_behavior: device_behavior,
         })
     }
 

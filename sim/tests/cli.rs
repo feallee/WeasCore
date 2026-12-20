@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 
 use weas_sim::encoding::{i_type, j_type, s_type, u_type};
 
-const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/rv32imac.lua");
+const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../cores/rv32imac.lua");
 
 fn write_bin(name: &str, words: &[u32]) -> PathBuf {
     let path = std::env::temp_dir().join(name);
@@ -237,14 +237,14 @@ fn board_owned_vmlinux_profile() {
 #[test]
 fn cli_board_lua_filename_self_contained() {
     let out = Command::new(env!("CARGO_BIN_EXE_weas-sim"))
-        .args(["--board", "ch32v307_eval.lua", "--max-steps", "1"])
+        .args(["--board", "ch32v307_evt.lua", "--max-steps", "1"])
         .output()
         .expect("run weas-sim");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
     assert!(
-        stdout.contains("board: CH32V307 Eval (ch32v307_eval.lua)"),
+        stdout.contains("board: CH32V307EVT (ch32v307_evt.lua)"),
         "stdout={stdout}"
     );
     assert!(stdout.contains("ELF32: entry="), "stdout={stdout}");
@@ -266,4 +266,19 @@ fn cli_evt_board_self_contained() {
     );
     assert!(stdout.contains("chip: CH32V307VCT6 (from board)"), "stdout={stdout}");
     assert!(stdout.contains("ELF32: entry="), "stdout={stdout}");
+}
+
+/// The shipped EVT USART_Printf firmware runs through the thin board manifest
+/// and the device script's TERM component.
+#[test]
+fn cli_evt_usart_printf_runs() {
+    let out = Command::new(env!("CARGO_BIN_EXE_weas-sim"))
+        .args(["--board", "ch32v307_evt.lua"])
+        .output()
+        .expect("run weas-sim");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("SystemClk:96000000"), "stdout={stdout}");
+    assert!(stdout.contains("This is printf example"), "stdout={stdout}");
 }
