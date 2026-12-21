@@ -1,17 +1,18 @@
 // Copyright (C) weas.top team. All rights reserved.
 
-//! WeasCore RISC-V simulator host (Rust + mlua).
+//! WeasCore RISC-V simulator host, implemented entirely in Rust.
 //!
-//! The instruction engine is a Lua kernel (`cores/rv32imac.lua` or
-//! `cores/rv64imac.lua`); this crate is the host that injects architectural
-//! state and drives `step()`.
+//! The instruction engine (`isa`) implements RV32IMAC and RV64IMAC/FD directly;
+//! there is no Lua dependency and no kernel script to load.
 pub mod board;
 pub mod chip;
+pub mod debug;
 pub mod defs;
-pub mod encoding;
-pub mod helpers;
-pub mod script;
 pub mod elf;
+pub mod encoding;
+pub mod gdb;
+pub mod isa;
+pub mod script;
 pub mod machine;
 
 pub use encoding::Program;

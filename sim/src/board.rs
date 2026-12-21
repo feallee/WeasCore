@@ -2,8 +2,8 @@
 
 //! Board-level assembly: components + named nets + logic-level propagation.
 //!
-//! The netlist itself is a Lua script (`boards/*.lua`). This module only
-//! propagates levels between chip pins/UARTs and board components.
+//! The netlist is defined as compiled-in Rust values in `defs.rs`. This module
+//! only propagates levels between chip pins/UARTs and board components.
 
 use std::io::Write;
 

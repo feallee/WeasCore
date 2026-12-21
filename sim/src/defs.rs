@@ -1,15 +1,14 @@
 // Copyright (C) weas.top team. All rights reserved.
 
-//! Script-driven hardware definitions (the "assembly equations" in
+//! Static hardware definitions (the "assembly equations" in
 //! `docs/REQUIREMENTS.md` §2.1/§2.2).
 //!
-//! Chip and board definitions are Lua scripts returning a declarative table.
-//! Rust only validates them and builds generic behaviour models; adding a new
-//! MCU or board means adding/editing a script, not touching the CPU kernel.
+//! Chip and board definitions are compiled into Rust as declarative values.
+//! Rust validates them and builds generic behaviour models; adding a new MCU
+//! or board means adding a static definition here, not touching the CPU kernel.
+//! No Lua script is parsed at runtime.
 
 use std::path::{Path, PathBuf};
-
-use mlua::{Lua, Table, Value};
 
 /// One physical memory backing store; several regions may alias the same one.
 #[derive(Clone, Debug)]
@@ -22,7 +21,7 @@ pub struct MemRegion {
 }
 
 /// Declarative peripheral instance. `kind` selects a Rust behaviour model;
-/// every address/IRQ/pin parameter comes from the script.
+/// every address/IRQ/pin parameter comes from the definition.
 #[derive(Clone, Debug)]
 pub struct PeriSpec {
     pub name: String,
@@ -41,7 +40,7 @@ pub struct PeriSpec {
 pub struct ChipDef {
     pub name: String,
     pub reset_pc: u64,
-    /// Lua core selected by this chip (e.g. `rv64imac` for Linux/HTIF).
+    /// Core selected by this chip (e.g. `rv64imac` for Linux/HTIF).
     pub kernel: Option<String>,
     /// Flat-RAM size for chip-less profiles; region sizes still own chip RAM.
     pub mem_size: Option<usize>,
@@ -52,7 +51,7 @@ pub struct ChipDef {
     pub regions: Vec<MemRegion>,
     pub peripherals: Vec<PeriSpec>,
     pub vendor_csrs: Vec<u16>,
-    /// Path the definition was loaded from (for diagnostics).
+    /// Path the definition corresponds to (for diagnostics).
     pub path: PathBuf,
 }
 
@@ -154,139 +153,10 @@ fn workspace() -> PathBuf {
         .to_path_buf()
 }
 
-/// Resolve `chips/<name>.lua`, an absolute path, or a path relative to cwd.
-pub fn resolve(script: &str, subdir: &str) -> Result<PathBuf, String> {
-    resolve_from(script, subdir, None)
-}
+/// Resolve a firmware path declared by a board.
+/// Every definition is compiled into Rust; only real firmware binaries are
+/// read from disk at runtime.
 
-/// Like `resolve`, but also searches `base` first so a board script can refer
-/// to a chip script sitting next to it.
-pub fn resolve_from(script: &str, subdir: &str, base: Option<&Path>) -> Result<PathBuf, String> {
-    let direct = Path::new(script);
-    if direct.is_file() {
-        return Ok(direct.to_path_buf());
-    }
-    let mut candidates = Vec::new();
-    if let Some(base) = base {
-        candidates.push(base.join(format!("{script}.lua")));
-        candidates.push(base.join(script));
-    }
-    let ws = workspace();
-    candidates.extend([
-        ws.join(subdir).join(format!("{script}.lua")),
-        ws.join(subdir).join(script),
-        ws.join(script),
-        PathBuf::from(format!("{subdir}/{script}.lua")),
-        PathBuf::from(script),
-    ]);
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| format!("{subdir} definition not found: {script}"))
-}
-
-fn get_i64(t: &Table, key: &str) -> Result<i64, String> {
-    t.get::<Value>(key)
-        .map_err(|e| e.to_string())?
-        .as_i64()
-        .ok_or_else(|| format!("expected integer field `{key}`"))
-}
-
-fn get_str(t: &Table, key: &str) -> Result<String, String> {
-    let v: Value = t.get(key).map_err(|e| e.to_string())?;
-    v.as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| format!("expected string field `{key}`"))
-}
-
-fn get_opt_i64(t: &Table, key: &str, default: i64) -> i64 {
-    t.get::<Value>(key)
-        .ok()
-        .and_then(|v| v.as_i64())
-        .unwrap_or(default)
-}
-
-fn get_opt_bool(t: &Table, key: &str, default: bool) -> bool {
-    t.get::<Value>(key)
-        .ok()
-        .and_then(|v| v.as_boolean())
-        .unwrap_or(default)
-}
-
-fn get_opt_str(t: &Table, key: &str) -> Option<String> {
-    t.get::<Value>(key)
-        .ok()
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-}
-
-fn array_of_tables(t: &Table, key: &str) -> Result<Vec<Table>, String> {
-    let arr = t
-        .get::<Table>(key)
-        .map_err(|_| format!("missing table array `{key}`"))?;
-    let mut out = Vec::new();
-    for item in arr.sequence_values::<Table>() {
-        out.push(item.map_err(|e| e.to_string())?);
-    }
-    Ok(out)
-}
-
-fn opt_array_of_tables(t: &Table, key: &str) -> Result<Vec<Table>, String> {
-    let Ok(arr) = t.get::<Table>(key) else { return Ok(Vec::new()) };
-    let mut out = Vec::new();
-    for item in arr.sequence_values::<Table>() {
-        out.push(item.map_err(|e| e.to_string())?);
-    }
-    Ok(out)
-}
-
-fn array_of_i64(t: &Table, key: &str) -> Vec<i64> {
-    let Ok(arr) = t.get::<Table>(key) else { return Vec::new() };
-    arr.sequence_values::<i64>().filter_map(Result::ok).collect()
-}
-
-fn array_of_str(t: &Table, key: &str) -> Vec<String> {
-    let Ok(arr) = t.get::<Table>(key) else { return Vec::new() };
-    arr.sequence_values::<String>()
-        .filter_map(Result::ok)
-        .collect()
-}
-
-/// Evaluate a definition script into a table in an existing Lua VM.
-/// Used by the behaviour host so chip and board callbacks share one VM.
-pub fn load_table(lua: &Lua, path: &Path) -> Result<Table, String> {
-    let src = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    lua.load(&src)
-        .set_name(path.to_string_lossy().as_ref())
-        .eval::<Table>()
-        .map_err(|e| format!("{}:{}", path.display(), e))
-}
-
-fn with_table<T>(path: &Path, f: impl FnOnce(&Table) -> Result<T, String>) -> Result<T, String> {
-    let lua = Lua::new();
-    let t = load_table(&lua, path)?;
-    f(&t)
-}
-
-fn parse_pin(s: &str) -> Result<(String, u32), String> {
-    // Accept both `A0` and the board-schematic style `PA0`.
-    let s = s.trim();
-    let (port, bits) = if s.len() >= 2 && s.as_bytes()[1].is_ascii_alphabetic() {
-        (&s[1..2], &s[2..])
-    } else {
-        (&s[0..1], &s[1..])
-    };
-    if !port.chars().all(|c| c.is_ascii_alphabetic()) {
-        return Err(format!("invalid GPIO pin `{s}`"));
-    }
-    let bit: u32 = bits.parse().map_err(|_| format!("invalid GPIO pin `{s}`"))?;
-    if bit > 31 {
-        return Err(format!("GPIO pin bit out of range: `{s}`"));
-    }
-    Ok((port.to_ascii_uppercase(), bit))
-}
-
-/// Resolve a firmware/kernel path declared by a board script.
 pub fn resolve_asset(asset: &str, base: &Path) -> Result<PathBuf, String> {
     let direct = Path::new(asset);
     if direct.is_file() {
@@ -299,354 +169,526 @@ pub fn resolve_asset(asset: &str, base: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("board asset not found: {asset}"))
 }
 
-/// Load and validate a chip definition script.
+/// Normalise a definition name: take the final path component (accepting both
+/// `/` and `\\`) and drop an optional legacy `.lua` suffix. This lets callers
+/// pass a short name, a path, or an absolute path (e.g. `Machine::set_board`).
+fn base_name(script: &str) -> &str {
+    let name = script.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(script);
+    name.strip_suffix(".lua").unwrap_or(name)
+}
+
+/// A peripheral with the same defaults the declarative definitions relied on.
+fn peri(name: &str, kind: &str, base: u64, size: u64) -> PeriSpec {
+    PeriSpec {
+        name: name.to_string(),
+        kind: kind.to_string(),
+        base,
+        size,
+        stride: 0x400,
+        ports: Vec::new(),
+        irq: 0,
+        irq_count: 128,
+        console: false,
+        words: Vec::new(),
+    }
+}
+
+/// CH32V307VCT6, compiled from the `chips/ch32v307` definition.
+fn ch32v307_def() -> ChipDef {
+    ChipDef {
+        name: "CH32V307VCT6".to_string(),
+        reset_pc: 0x0800_0000,
+        kernel: Some("rv32imac".to_string()),
+        mem_size: None,
+        boot_header_addr: None,
+        boot_header_unit: 1,
+        stores: vec!["flash".to_string(), "sram".to_string()],
+        regions: vec![
+            MemRegion {
+                name: "flash_alias".to_string(),
+                base: 0x0000_0000,
+                size: 0x4_0000,
+                store: 0,
+                writable: true,
+            },
+            MemRegion {
+                name: "flash".to_string(),
+                base: 0x0800_0000,
+                size: 0x4_0000,
+                store: 0,
+                writable: true,
+            },
+            MemRegion {
+                name: "sram".to_string(),
+                base: 0x2000_0000,
+                size: 0x1_0000,
+                store: 1,
+                writable: true,
+            },
+        ],
+        peripherals: vec![
+            PeriSpec {
+                stride: 0x400,
+                ports: vec![
+                    "A".to_string(),
+                    "B".to_string(),
+                    "C".to_string(),
+                    "D".to_string(),
+                    "E".to_string(),
+                ],
+                ..peri("GPIO", "gpio", 0x4001_0800, 0x1400)
+            },
+            PeriSpec {
+                irq: 53,
+                console: true,
+                ..peri("USART1", "uart", 0x4001_3800, 0x20)
+            },
+            PeriSpec {
+                irq: 54,
+                ..peri("USART2", "uart", 0x4000_4400, 0x20)
+            },
+            PeriSpec {
+                irq: 55,
+                ..peri("USART3", "uart", 0x4000_4800, 0x20)
+            },
+            PeriSpec {
+                irq: 68,
+                ..peri("UART4", "uart", 0x4000_4C00, 0x20)
+            },
+            PeriSpec {
+                irq: 69,
+                ..peri("UART5", "uart", 0x4000_5000, 0x20)
+            },
+            PeriSpec {
+                irq: 87,
+                ..peri("USART6", "uart", 0x4000_5400, 0x20)
+            },
+            PeriSpec {
+                irq: 88,
+                ..peri("UART7", "uart", 0x4000_5800, 0x20)
+            },
+            PeriSpec {
+                irq: 89,
+                ..peri("UART8", "uart", 0x4000_5C00, 0x20)
+            },
+            peri("PFIC", "pfic", 0xE000_E000, 0x1000),
+            PeriSpec {
+                irq: 1,
+                ..peri("SysTick", "systick", 0xE000_E010, 0x10)
+            },
+            PeriSpec {
+                irq: 12,
+                ..peri("SysCnt", "scnt", 0xE000_F000, 0x18)
+            },
+            peri("RCC", "rcc", 0x4002_1000, 0x20),
+            PeriSpec {
+                irq: 22,
+                ..peri("EXTI", "exti", 0x4001_0000, 0x800)
+            },
+            PeriSpec {
+                irq: 41,
+                ..peri("TIM1", "timer", 0x4001_2C00, 0x400)
+            },
+            PeriSpec {
+                irq: 44,
+                ..peri("TIM2", "timer", 0x4000_0000, 0x400)
+            },
+            PeriSpec {
+                irq: 27,
+                ..peri("DMA1", "dma", 0x4002_0000, 0x400)
+            },
+            PeriSpec {
+                words: vec![(0x70C, 0x4000)],
+                ..peri("SystemROM", "rom", 0x1FFF_F000, 0x1000)
+            },
+            peri("EXTEN", "null", 0x4002_3800, 0x10),
+            peri("APB", "unimplemented", 0x4000_0000, 0x10_0000),
+            peri("Private", "unimplemented", 0xE000_0000, 0x10_0000),
+        ],
+        vendor_csrs: vec![0x7C0, 0x800, 0x804, 0xBC0],
+        path: workspace().join("chips/ch32v307"),
+    }
+}
+
+/// riscv-angel RV64 target, compiled from the `chips/riscv64_angel` definition.
+fn riscv64_angel_def() -> ChipDef {
+    ChipDef {
+        name: "riscv64_angel".to_string(),
+        reset_pc: 0x0000_2000,
+        kernel: Some("rv64imac".to_string()),
+        mem_size: Some(0x00A0_0000),
+        boot_header_addr: Some(0x0000_0000),
+        boot_header_unit: 0x0010_0000,
+        stores: vec!["ram".to_string()],
+        regions: vec![MemRegion {
+            name: "ram".to_string(),
+            base: 0x0000_0000,
+            size: 0x00A0_0000,
+            store: 0,
+            writable: true,
+        }],
+        peripherals: vec![PeriSpec {
+            console: true,
+            irq: 6,
+            ..peri("HTIF", "htif", 0x4000_0000, 0x1000)
+        }],
+        vendor_csrs: vec![0x51E, 0x51F],
+        path: workspace().join("chips/riscv64_angel"),
+    }
+}
+
+/// Minimal scripted chip fixture, compiled from the `scripted` definition.
+fn scripted_def() -> ChipDef {
+    ChipDef {
+        name: "Scripted".to_string(),
+        reset_pc: 0x0800_0000,
+        kernel: None,
+        mem_size: None,
+        boot_header_addr: None,
+        boot_header_unit: 1,
+        stores: vec!["flash".to_string()],
+        regions: vec![MemRegion {
+            name: "flash".to_string(),
+            base: 0x0800_0000,
+            size: 0x100,
+            store: 0,
+            writable: true,
+        }],
+        peripherals: vec![peri("TEST", "unimplemented", 0x4000_0000, 0x100)],
+        vendor_csrs: Vec::new(),
+        path: workspace().join("sim/tests/fixtures/scripted"),
+    }
+}
+
+/// CH32V307EVT board, compiled from the `ch32v307_evt` definition composed
+/// with the `ch32v307_evt` device netlist.
+fn ch32v307_evt_def() -> BoardDef {
+    BoardDef {
+        name: "CH32V307EVT".to_string(),
+        description: None,
+        chip: Some("ch32v307".to_string()),
+        kernel: None,
+        elf: Some("../firmware/USART_Printf.elf".to_string()),
+        mem_size: None,
+        max_steps: Some(2_000_000),
+        tohost: None,
+        reset_pc: Some(0x0800_0000),
+        components: vec![
+            ComponentSpec {
+                name: "LED1".to_string(),
+                kind: ComponentKind::Led,
+                active_low: true,
+                uart: 0,
+                irq: 0,
+            },
+            ComponentSpec {
+                name: "LED2".to_string(),
+                kind: ComponentKind::Led,
+                active_low: true,
+                uart: 0,
+                irq: 0,
+            },
+            ComponentSpec {
+                name: "KEY1".to_string(),
+                kind: ComponentKind::Button,
+                active_low: true,
+                uart: 0,
+                irq: 22,
+            },
+            ComponentSpec {
+                name: "TERM".to_string(),
+                kind: ComponentKind::UartTerminal,
+                active_low: false,
+                uart: 0,
+                irq: 0,
+            },
+            ComponentSpec {
+                name: "PWM1".to_string(),
+                kind: ComponentKind::Generic,
+                active_low: false,
+                uart: 0,
+                irq: 0,
+            },
+        ],
+        nets: vec![
+            NetSpec {
+                name: "led1_jumper".to_string(),
+                points: vec![
+                    Endpoint::Pin {
+                        port: "A".to_string(),
+                        bit: 0,
+                    },
+                    Endpoint::Component {
+                        name: "LED1".to_string(),
+                        pin: "A".to_string(),
+                    },
+                ],
+            },
+            NetSpec {
+                name: "led2_jumper".to_string(),
+                points: vec![
+                    Endpoint::Pin {
+                        port: "A".to_string(),
+                        bit: 1,
+                    },
+                    Endpoint::Component {
+                        name: "LED2".to_string(),
+                        pin: "A".to_string(),
+                    },
+                ],
+            },
+            NetSpec {
+                name: "key1_jumper".to_string(),
+                points: vec![
+                    Endpoint::Pin {
+                        port: "A".to_string(),
+                        bit: 0,
+                    },
+                    Endpoint::Component {
+                        name: "KEY1".to_string(),
+                        pin: "A".to_string(),
+                    },
+                ],
+            },
+            NetSpec {
+                name: "tim1_pwm".to_string(),
+                points: vec![
+                    Endpoint::Pin {
+                        port: "A".to_string(),
+                        bit: 8,
+                    },
+                    Endpoint::Component {
+                        name: "PWM1".to_string(),
+                        pin: "CH1".to_string(),
+                    },
+                ],
+            },
+            NetSpec {
+                name: "term".to_string(),
+                points: vec![
+                    Endpoint::UartTx(0),
+                    Endpoint::Component {
+                        name: "TERM".to_string(),
+                        pin: "RX".to_string(),
+                    },
+                ],
+            },
+            NetSpec {
+                name: "usart2_to_usart3".to_string(),
+                points: vec![Endpoint::UartTx(1), Endpoint::UartRx(2)],
+            },
+            NetSpec {
+                name: "usart3_to_usart2".to_string(),
+                points: vec![Endpoint::UartTx(2), Endpoint::UartRx(1)],
+            },
+        ],
+        clocks: vec![
+            ClockSpec {
+                name: "HSE".to_string(),
+                source: "crystal".to_string(),
+                frequency_hz: 8_000_000,
+            },
+            ClockSpec {
+                name: "LSE".to_string(),
+                source: "crystal".to_string(),
+                frequency_hz: 32_768,
+            },
+            ClockSpec {
+                name: "SYSCLK".to_string(),
+                source: "PLL_HSE".to_string(),
+                frequency_hz: 120_000_000,
+            },
+        ],
+        resets: vec![ResetSpec {
+            name: "NRST".to_string(),
+            target: "CH32V307VCT6".to_string(),
+            active_low: true,
+        }],
+        irqs: vec![
+            IrqRouteSpec {
+                name: "KEY1".to_string(),
+                source: "EXTI0".to_string(),
+                irq: 22,
+                trigger: "falling".to_string(),
+            },
+            IrqRouteSpec {
+                name: "USART1".to_string(),
+                source: "USART1".to_string(),
+                irq: 53,
+                trigger: "level".to_string(),
+            },
+            IrqRouteSpec {
+                name: "USART2".to_string(),
+                source: "USART2".to_string(),
+                irq: 54,
+                trigger: "level".to_string(),
+            },
+            IrqRouteSpec {
+                name: "USART3".to_string(),
+                source: "USART3".to_string(),
+                irq: 55,
+                trigger: "level".to_string(),
+            },
+            IrqRouteSpec {
+                name: "TIM1_UP".to_string(),
+                source: "TIM1".to_string(),
+                irq: 41,
+                trigger: "level".to_string(),
+            },
+            IrqRouteSpec {
+                name: "DMA1_CH1".to_string(),
+                source: "DMA1".to_string(),
+                irq: 27,
+                trigger: "level".to_string(),
+            },
+            IrqRouteSpec {
+                name: "DMA1_CH2".to_string(),
+                source: "DMA1".to_string(),
+                irq: 28,
+                trigger: "level".to_string(),
+            },
+            IrqRouteSpec {
+                name: "DMA1_CH3".to_string(),
+                source: "DMA1".to_string(),
+                irq: 29,
+                trigger: "level".to_string(),
+            },
+        ],
+        dma: vec![
+            DmaRouteSpec {
+                name: "usart2_tx".to_string(),
+                request: "USART2_TX".to_string(),
+                channel: 7,
+                target: "USART2".to_string(),
+            },
+            DmaRouteSpec {
+                name: "usart2_rx".to_string(),
+                request: "USART2_RX".to_string(),
+                channel: 6,
+                target: "USART2".to_string(),
+            },
+            DmaRouteSpec {
+                name: "usart3_tx".to_string(),
+                request: "USART3_TX".to_string(),
+                channel: 2,
+                target: "USART3".to_string(),
+            },
+            DmaRouteSpec {
+                name: "usart3_rx".to_string(),
+                request: "USART3_RX".to_string(),
+                channel: 3,
+                target: "USART3".to_string(),
+            },
+            DmaRouteSpec {
+                name: "adc1".to_string(),
+                request: "ADC1".to_string(),
+                channel: 1,
+                target: "ADC1".to_string(),
+            },
+            DmaRouteSpec {
+                name: "mem2mem".to_string(),
+                request: "MEM2MEM".to_string(),
+                channel: 3,
+                target: "SRAM".to_string(),
+            },
+        ],
+        device_path: Some(workspace().join("devices/ch32v307_evt")),
+        path: workspace().join("boards/ch32v307_evt"),
+    }
+}
+
+/// riscv-angel vmlinux board, compiled from the `vmlinux` definition.
+fn vmlinux_def() -> BoardDef {
+    BoardDef {
+        name: "riscv-angel vmlinux".to_string(),
+        description: None,
+        chip: Some("riscv64_angel".to_string()),
+        kernel: None,
+        elf: Some("../docs/vmlinux".to_string()),
+        mem_size: None,
+        max_steps: Some(30_000_000),
+        tohost: None,
+        reset_pc: None,
+        components: vec![ComponentSpec {
+            name: "TERM".to_string(),
+            kind: ComponentKind::UartTerminal,
+            active_low: false,
+            uart: 0,
+            irq: 0,
+        }],
+        nets: vec![NetSpec {
+            name: "console".to_string(),
+            points: vec![
+                Endpoint::UartTx(0),
+                Endpoint::Component {
+                    name: "TERM".to_string(),
+                    pin: "RX".to_string(),
+                },
+            ],
+        }],
+        clocks: Vec::new(),
+        resets: Vec::new(),
+        irqs: Vec::new(),
+        dma: Vec::new(),
+        device_path: None,
+        path: workspace().join("boards/vmlinux"),
+    }
+}
+
+/// Minimal scripted board fixture, compiled from the `scripted_board` definition.
+fn scripted_board_def() -> BoardDef {
+    BoardDef {
+        name: "Scripted Board".to_string(),
+        description: None,
+        chip: Some("scripted".to_string()),
+        kernel: None,
+        elf: None,
+        mem_size: None,
+        max_steps: None,
+        tohost: None,
+        reset_pc: None,
+        components: vec![ComponentSpec {
+            name: "L".to_string(),
+            kind: ComponentKind::Led,
+            active_low: false,
+            uart: 0,
+            irq: 0,
+        }],
+        nets: Vec::new(),
+        clocks: Vec::new(),
+        resets: Vec::new(),
+        irqs: Vec::new(),
+        dma: Vec::new(),
+        device_path: None,
+        path: workspace().join("sim/tests/fixtures/scripted_board"),
+    }
+}
+
+/// Load a built-in chip definition by name. Unknown names are rejected.
 pub fn load_chip(script: &str) -> Result<ChipDef, String> {
     load_chip_from(script, None)
 }
 
-/// Load a chip definition, searching `base` (e.g. the board's directory) too.
-pub fn load_chip_from(script: &str, base: Option<&Path>) -> Result<ChipDef, String> {
-    let path = resolve_from(script, "chips", base)?;
-    with_table(&path, |t| {
-    let name = get_str(&t, "name")?;
-    let reset_pc = get_i64(&t, "reset_pc")? as u64;
-    let kernel = get_opt_str(&t, "kernel");
-    let mem_size = get_opt_i64(&t, "mem_size", 0);
-    let mem_size = if mem_size == 0 {
-        None
-    } else if mem_size < 0 {
-        return Err(format!("{}: `mem_size` must be positive", path.display()));
-    } else {
-        Some(mem_size as usize)
-    };
-    let boot_header_addr = get_opt_i64(&t, "boot_header_addr", -1);
-    let boot_header_addr = if boot_header_addr < 0 {
-        None
-    } else {
-        Some(boot_header_addr as u64)
-    };
-    let boot_header_unit = get_opt_i64(&t, "boot_header_unit", 1);
-    if boot_header_unit <= 0 {
-        return Err(format!("{}: `boot_header_unit` must be positive", path.display()));
+/// Load a built-in chip definition, also accepting a path with `base` as the
+/// search directory (kept for callers that resolve chip paths from a board).
+pub fn load_chip_from(script: &str, _base: Option<&Path>) -> Result<ChipDef, String> {
+    match base_name(script) {
+        "ch32v307" => Ok(ch32v307_def()),
+        "riscv64_angel" => Ok(riscv64_angel_def()),
+        "scripted" => Ok(scripted_def()),
+        other => Err(format!("unknown chip definition: {other}")),
     }
-
-    let store_names = array_of_str(&t, "memory");
-    if store_names.is_empty() {
-        return Err(format!("{}: `memory` must list at least one backing store", path.display()));
-    }
-
-    let mut regions = Vec::new();
-    for (i, r) in array_of_tables(&t, "regions")?.into_iter().enumerate() {
-        let store_name = get_str(&r, "store")?;
-        let store = store_names
-            .iter()
-            .position(|s| *s == store_name)
-            .ok_or_else(|| format!("region {i}: unknown store `{store_name}`"))?;
-        regions.push(MemRegion {
-            name: get_str(&r, "name")?,
-            base: get_i64(&r, "base")? as u64,
-            size: get_i64(&r, "size")? as u64,
-            store,
-            writable: get_opt_bool(&r, "writable", true),
-        });
-    }
-    if regions.is_empty() {
-        return Err(format!("{}: `regions` must not be empty", path.display()));
-    }
-    for r in &regions {
-        if r.size == 0 || r.base.checked_add(r.size).is_none() {
-            return Err(format!("region `{}`: invalid size", r.name));
-        }
-    }
-    if !regions
-        .iter()
-        .any(|x| reset_pc >= x.base && reset_pc < x.base + x.size)
-    {
-        return Err(format!(
-            "{}: reset_pc 0x{reset_pc:08X} is outside all memory regions",
-            path.display()
-        ));
-    }
-
-    let mut peripherals = Vec::new();
-    for (i, p) in array_of_tables(&t, "peripherals")?.into_iter().enumerate() {
-        let kind = get_str(&p, "kind")?;
-        if !matches!(
-            kind.as_str(),
-            "gpio" | "uart" | "pfic" | "systick" | "scnt" | "rcc" | "rom" | "null"
-            | "htif" | "unimplemented" | "exti" | "timer" | "dma"
-        ) {
-            return Err(format!("peripheral {i}: unknown kind `{kind}`"));
-        }
-        let base = get_i64(&p, "base")? as u64;
-        let size = get_opt_i64(&p, "size", 0x1000) as u64;
-        if size == 0 || base.checked_add(size).is_none() {
-            return Err(format!("peripheral {}: invalid base/size", get_opt_str(&p, "name").unwrap_or(i.to_string())));
-        }
-        let mut words = Vec::new();
-        if let Ok(w) = p.get::<Table>("words") {
-            for pair in w.pairs::<i64, i64>() {
-                let (off, val) = pair.map_err(|e| e.to_string())?;
-                if off < 0 || off as u64 >= size {
-                    return Err(format!("peripheral {i}: ROM word offset out of range"));
-                }
-                words.push((off as u64, val as u32));
-            }
-        }
-        peripherals.push(PeriSpec {
-            name: get_opt_str(&p, "name").unwrap_or_else(|| kind.clone()),
-            kind,
-            base,
-            size,
-            stride: get_opt_i64(&p, "stride", 0x400) as u64,
-            ports: array_of_str(&p, "ports"),
-            irq: get_opt_i64(&p, "irq", 0) as u32,
-            irq_count: get_opt_i64(&p, "irq_count", 128) as usize,
-            console: get_opt_bool(&p, "console", false),
-            words,
-        });
-    }
-    let vendor_csrs = array_of_i64(&t, "vendor_csrs")
-        .into_iter()
-        .map(|v| {
-            if !(0..=0xFFF).contains(&v) {
-                Err(format!("vendor CSR out of range: 0x{v:X}"))
-            } else {
-                Ok(v as u16)
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(ChipDef {
-        name,
-        reset_pc,
-        kernel,
-        mem_size,
-        boot_header_addr,
-        boot_header_unit: boot_header_unit as u64,
-        stores: store_names,
-        regions,
-        peripherals,
-        vendor_csrs,
-        path: path.clone(),
-    })
-})
 }
 
-fn parse_endpoint(v: &Value) -> Result<Endpoint, String> {
-    let t = v.as_table().ok_or_else(|| "net point must be a table".to_string())?;
-    if let Some(pin) = get_opt_str(t, "pin") {
-        let (port, bit) = parse_pin(&pin)?;
-        return Ok(Endpoint::Pin { port, bit });
-    }
-    if let Some(tx) = t.get::<Value>("uart_tx").ok().and_then(|v| v.as_i64()) {
-        if tx < 0 { return Err("uart_tx index must not be negative".to_string()); }
-        return Ok(Endpoint::UartTx(tx as usize));
-    }
-    if let Some(rx) = t.get::<Value>("uart_rx").ok().and_then(|v| v.as_i64()) {
-        if rx < 0 { return Err("uart_rx index must not be negative".to_string()); }
-        return Ok(Endpoint::UartRx(rx as usize));
-    }
-    if let Some(name) = get_opt_str(t, "component") {
-        return Ok(Endpoint::Component {
-            name,
-            pin: get_opt_str(t, "pin_at").unwrap_or_default(),
-        });
-    }
-    Err("net point needs `pin`, `uart_tx`, `uart_rx`, or `component`".to_string())
-}
-
-/// Parse an already-evaluated board table. A device script may have been
-/// merged into it by `load_board`, so this function stays unaware of paths.
-fn parse_board_table(
-    t: &Table,
-    path: &Path,
-    device_path: Option<PathBuf>,
-) -> Result<BoardDef, String> {
-    let name = get_str(&t, "name")?;
-    let description = get_opt_str(&t, "description");
-    let chip = get_opt_str(&t, "chip");
-    let kernel = get_opt_str(&t, "kernel");
-    let mut elf = get_opt_str(&t, "elf");
-    let mut reset_pc = None;
-    if let Ok(boot) = t.get::<Table>("boot") {
-        if let Some(path) = get_opt_str(&boot, "elf") { elf = Some(path); }
-        let pc = get_opt_i64(&boot, "reset_pc", -1);
-        if pc >= 0 { reset_pc = Some(pc as u64); }
-    }
-    let mem_size = get_opt_i64(&t, "mem_size", 0);
-    let mem_size = if mem_size == 0 {
-        None
-    } else if mem_size < 0 {
-        return Err(format!("{}: `mem_size` must be positive", path.display()));
-    } else {
-        Some(mem_size as usize)
-    };
-    let max_steps = get_opt_i64(&t, "max_steps", 0);
-    let max_steps = if max_steps == 0 {
-        None
-    } else if max_steps < 0 {
-        return Err(format!("{}: `max_steps` must be positive", path.display()));
-    } else {
-        Some(max_steps as u64)
-    };
-    let tohost = get_opt_i64(&t, "tohost", 0);
-    let tohost = if tohost == 0 {
-        None
-    } else if !(0..=u32::MAX as i64).contains(&tohost) {
-        return Err(format!("{}: `tohost` out of range", path.display()));
-    } else {
-        Some(tohost as u32)
-    };
-
-    let mut components = Vec::new();
-    for (i, c) in array_of_tables(&t, "components")?.into_iter().enumerate() {
-        let kind = match get_str(&c, "kind")?.as_str() {
-            "led" => ComponentKind::Led,
-            "button" => ComponentKind::Button,
-            "uart_terminal" => ComponentKind::UartTerminal,
-            "generic" => ComponentKind::Generic,
-            other => return Err(format!("component {i}: unknown kind `{other}`")),
-        };
-        components.push(ComponentSpec {
-            name: get_str(&c, "name")?,
-            kind,
-            active_low: get_opt_bool(&c, "active_low", false),
-            uart: get_opt_i64(&c, "uart", 0) as usize,
-            irq: get_opt_i64(&c, "irq", 0) as u32,
-        });
-    }
-    for (i, c) in components.iter().enumerate() {
-        if components[..i].iter().any(|x| x.name == c.name) {
-            return Err(format!("duplicate component name `{}`", c.name));
-        }
-    }
-
-    let mut nets = Vec::new();
-    for (i, n) in array_of_tables(&t, "nets")?.into_iter().enumerate() {
-        let pts = n
-            .get::<Table>("points")
-            .map_err(|_| format!("net {i}: missing `points`"))?;
-        let mut points = Vec::new();
-        for p in pts.sequence_values::<Value>() {
-            points.push(parse_endpoint(&p.map_err(|e| e.to_string())?)?);
-        }
-        if points.len() < 2 {
-            return Err(format!("net {i}: needs at least two points"));
-        }
-        for e in &points {
-            if let Endpoint::Component { name, .. } = e {
-                if !components.iter().any(|c| c.name == *name) {
-                    return Err(format!("net {i}: unknown component `{name}`"));
-                }
-            }
-        }
-        nets.push(NetSpec {
-            name: get_opt_str(&n, "name").unwrap_or_else(|| format!("net{i}")),
-            points,
-        });
-    }
-
-    let mut clocks = Vec::new();
-    for (i, c) in opt_array_of_tables(&t, "clocks")?.into_iter().enumerate() {
-        let hz = get_opt_i64(&c, "frequency_hz", 0);
-        if hz <= 0 {
-            return Err(format!("clock {i}: `frequency_hz` must be positive"));
-        }
-        clocks.push(ClockSpec {
-            name: get_str(&c, "name")?,
-            source: get_opt_str(&c, "source").unwrap_or_else(|| "unspecified".to_string()),
-            frequency_hz: hz as u64,
-        });
-    }
-
-    let mut resets = Vec::new();
-    for (_, r) in opt_array_of_tables(&t, "resets")?.into_iter().enumerate() {
-        resets.push(ResetSpec {
-            name: get_str(&r, "name")?,
-            target: get_str(&r, "target")?,
-            active_low: get_opt_bool(&r, "active_low", true),
-        });
-    }
-
-    let mut irqs = Vec::new();
-    for (i, r) in opt_array_of_tables(&t, "irqs")?.into_iter().enumerate() {
-        let irq = get_opt_i64(&r, "irq", -1);
-        if !(0..=u32::MAX as i64).contains(&irq) {
-            return Err(format!("irq route {i}: `irq` out of range"));
-        }
-        irqs.push(IrqRouteSpec {
-            name: get_str(&r, "name")?,
-            source: get_str(&r, "source")?,
-            irq: irq as u32,
-            trigger: get_opt_str(&r, "trigger").unwrap_or_else(|| "level".to_string()),
-        });
-    }
-
-    let mut dma = Vec::new();
-    for (i, d) in opt_array_of_tables(&t, "dma")?.into_iter().enumerate() {
-        let channel = get_opt_i64(&d, "channel", -1);
-        if !(0..=u32::MAX as i64).contains(&channel) {
-            return Err(format!("dma route {i}: `channel` out of range"));
-        }
-        dma.push(DmaRouteSpec {
-            name: get_str(&d, "name")?,
-            request: get_str(&d, "request")?,
-            channel: channel as u32,
-            target: get_str(&d, "target")?,
-        });
-    }
-
-    Ok(BoardDef {
-        name,
-        description,
-        chip,
-        kernel,
-        elf,
-        mem_size,
-        max_steps,
-        tohost,
-        reset_pc,
-        components,
-        nets,
-        clocks,
-        resets,
-        irqs,
-        dma,
-        device_path,
-        path: path.to_path_buf(),
-    })
-}
-
-/// Load and validate a board script. If it declares `device = "..."`, the
-/// device script is merged into the board table under `devices/`, so the
-/// board stays a thin manifest (chip + boot) and the device owns components,
-/// nets and topology.
+/// Load a built-in board definition by short name or path. `Machine::set_board`
+/// may pass an absolute path, so the final path component is matched.
 pub fn load_board(script: &str) -> Result<BoardDef, String> {
-    let path = resolve(script, "boards")?;
-    let lua = Lua::new();
-    let board = load_table(&lua, &path)?;
-    // Do not pass the board directory as `base`: a board and its device often
-    // share a name, and the board-local file would shadow devices/<name>.lua.
-    let device_path = get_opt_str(&board, "device")
-        .map(|spec| resolve_from(&spec, "devices", None))
-        .transpose()?;
-    if let Some(device_path) = &device_path {
-        let device = load_table(&lua, device_path)?;
-        for pair in device.clone().pairs::<Value, Value>() {
-            let (key, value) = pair.map_err(|e| e.to_string())?;
-            if let Value::String(k) = &key {
-                if matches!(
-                    k.to_str().ok().as_deref(),
-                    Some("name" | "chip" | "kernel" | "elf" | "mem_size" | "max_steps" | "tohost" | "boot")
-                ) {
-                    continue;
-                }
-            }
-            board.set(key, value).map_err(|e| e.to_string())?;
-        }
+    match base_name(script) {
+        "ch32v307_evt" => Ok(ch32v307_evt_def()),
+        "vmlinux" => Ok(vmlinux_def()),
+        "scripted_board" => Ok(scripted_board_def()),
+        other => Err(format!("unknown board definition: {other}")),
     }
-    parse_board_table(&board, &path, device_path)
 }
 
 /// Cross-check a loaded board against the chip it attaches to. This catches

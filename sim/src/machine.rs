@@ -1,18 +1,15 @@
 // Copyright (C) weas.top team. All rights reserved.
 
-//! Host-side architectural state + the bridge that embeds `cores/rv32imac.lua`.
+//! Host-side architectural state for the pure-Rust RISC-V simulator.
 //!
-//! The Lua kernel owns fetch / decode / execute. This module owns every bit of
-//! architectural state the kernel touches through host-injected globals:
-//! `X` / `FR` (register files with `read`/`write` methods), `pc`, `Mem`, `Csr`,
-//! `raise`, `set_pc`, `mret`, `wfi`.
+//! Instruction fetch / decode / execute lives in `isa.rs`; this module owns
+//! every bit of architectural state: memory, CSRs, chip, TLB, HTIF, console,
+//! timers and traps.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::io::Write;
 use std::path::Path;
 use std::rc::Rc;
-
-use mlua::{Function, Lua, Result as LuaResult, Table};
 
 pub const M32: u32 = 0xFFFF_FFFF;
 pub const M64: u64 = 0xFFFF_FFFF_FFFF_FFFF;
@@ -37,6 +34,16 @@ pub const CSR_MCAUSE: u16 = 0x342;
 pub const CSR_MTVAL: u16 = 0x343;
 pub const CSR_MIP: u16 = 0x344;
 pub const CSR_HARTID: u16 = 0xF14;
+
+// RISC-V Debug Spec 0.13 CSRs used by the debug module / debugger.
+pub const CSR_DCSR: u16 = 0x7B0;
+pub const CSR_DPC: u16 = 0x7B1;
+pub const CSR_DSCRATCH0: u16 = 0x7B2;
+pub const CSR_DSCRATCH1: u16 = 0x7B3;
+// Hardware trigger CSRs: the engine does not implement triggers, so they read
+// back as zero (tselect/tdata1..3 all zero advertises "no triggers").
+const CSR_TRIGGERS: [u16; 4] = [0x7A0, 0x7A1, 0x7A2, 0x7A3];
+const DCSR_XDEBUGVER: u64 = 4 << 28;
 
 // riscv-angel legacy privileged CSRs (old pre-ratification draft).
 const L_STATUS: u16 = 0x50A;
@@ -80,6 +87,7 @@ const LEGACY_PTE_SW: u64 = 1 << 7;
 const LEGACY_PTE_SX: u64 = 1 << 8;
 
 const LEGACY_CAUSE_INSTR_FAULT: u64 = 1;
+#[allow(dead_code)]
 const LEGACY_CAUSE_ILLEGAL: u64 = 2;
 const LEGACY_CAUSE_LOAD_FAULT: u64 = 10;
 const LEGACY_CAUSE_STORE_FAULT: u64 = 11;
@@ -106,7 +114,7 @@ const MSTATUS_MPIE: u64 = 1 << 7;
 const MSTATUS_MPP: u64 = 3 << 11;
 
 #[derive(Clone, Copy)]
-enum Access {
+pub(crate) enum Access {
     Exec,
     Load,
     Store,
@@ -122,7 +130,7 @@ impl std::fmt::Debug for Access {
     }
 }
 
-/// State shared between the Rust driver and the Lua callbacks.
+/// Architectural state of the machine (registers, memory, CSRs and chip model).
 pub struct Inner {
     pub mem: Vec<u8>,
     /// Optional chip-level model (memory map + peripherals). When present,
@@ -136,10 +144,10 @@ pub struct Inner {
     pub priv_mode: u64,
     pub xlen: u8,
     pub legacy: bool,
-    pub instret: u64,
-    pub cycle: u64,
+    pub(crate) instret: u64,
+    pub(crate) cycle: u64,
     /// Pending trap: (cause, tval). Set by `raise` / faulting bus access.
-    pub trap: Option<(u64, u64)>,
+    pub(crate) trap: Option<(u64, u64)>,
     tlb: Vec<u32>,
     tlb_tag: Vec<u64>,
     /// Physical address of the PTE each entry was translated from, so a PTE
@@ -154,7 +162,7 @@ pub struct Inner {
     pt_pages: Vec<bool>,
     /// Optional PC trace, e.g. WEAS_TRACE_PC=0x80009f70,0x80009da4
     trace_pcs: Vec<u64>,
-    cur_pc: u64,
+    pub(crate) cur_pc: u64,
     cur_regs: [u64; 32],
     /// Optional physical-write trace range, e.g. WEAS_TRACE_WRITE=0x2A6000,0x2A60A0
     trace_wr: Option<(u64, u64)>,
@@ -168,11 +176,16 @@ pub struct Inner {
     trace_pte: bool,
     pte_log: u32,
     /// PC of the instruction currently being fetched (for synchronous traps).
-    exec_pc: u64,
+    pub(crate) exec_pc: u64,
     /// Halt detection used by the batched `run` loop.
+    #[allow(dead_code)]
     stuck_pc: u64,
+    #[allow(dead_code)]
     stuck: u32,
     halted: bool,
+    /// Core halt state (Debug Mode, dcsr.cause valid).  Part of the core state
+    /// that a snapshot must preserve.
+    pub(crate) debug_halted: bool,
     /// Host console input, forwarded to the guest when it idles.
     con_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     con_buf: std::collections::VecDeque<u8>,
@@ -232,6 +245,7 @@ impl Inner {
             stuck_pc: u64::MAX,
             stuck: 0,
             halted: false,
+            debug_halted: false,
             con_rx: None,
             con_buf: std::collections::VecDeque::new(),
             con_pending: Vec::new(),
@@ -249,11 +263,15 @@ impl Inner {
             // harmless; rejecting them makes the guest take an illegal-instruction
             // trap and kills init.
             CSR_FFLAGS, CSR_FRM, CSR_FCSR,
+            // Debug mode state (Debug Spec 0.13).
+            CSR_DCSR, CSR_DPC, CSR_DSCRATCH0, CSR_DSCRATCH1,
+            CSR_TRIGGERS[0], CSR_TRIGGERS[1], CSR_TRIGGERS[2], CSR_TRIGGERS[3],
             // Vendor-private CSRs come from the chip definition script and
             // are registered by `set_chip`, not hardcoded in the core.
         ] {
             inner.csr_set(reg, 0);
         }
+        inner.csr_set(CSR_DCSR, DCSR_XDEBUGVER);
         // riscv-angel boots in supervisor mode with 64-bit U/S state and
         // exceptions disabled (STATUS.S | STATUS.U64 | STATUS.S64).
         inner.csr_set(L_STATUS, SR_S | SR_U64 | SR_S64);
@@ -439,7 +457,7 @@ impl Inner {
     /// Only done while the guest sits in its idle loop (see `LEGACY_IDLE_PC`),
     /// which is what riscv-angel does: injecting mid-boot would corrupt the
     /// HTIF device handshake.  Returns true when an interrupt was raised.
-    fn service_console(&mut self, pc: u64) -> bool {
+    pub(crate) fn service_console(&mut self, pc: u64) -> bool {
         if (pc & 0xFFFF_FFFF) != LEGACY_IDLE_PC {
             return false;
         }
@@ -496,7 +514,16 @@ impl Inner {
         }
         let m = self.mask();
         let mut v = v & m;
+        // Triggers are not implemented: writes are ignored so tselect/tdata1
+        // stay zero and debuggers enumerate no hardware triggers.
+        if CSR_TRIGGERS.contains(&n) {
+            return Ok(());
+        }
         match n {
+            // Debug CSRs: dpc keeps IALIGN alignment; dcsr.xdebugver is fixed
+            // to 4 (Debug Spec 0.13) while the debugger owns the other bits.
+            CSR_DPC => v &= !1,
+            CSR_DCSR => v = (v & !DCSR_XDEBUGVER) | DCSR_XDEBUGVER,
             CSR_MSTATUS => {
                 let writable = MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP;
                 let cur = self.csr_get(n);
@@ -527,7 +554,7 @@ impl Inner {
         Ok(())
     }
 
-    fn mem_read_raw(&mut self, width: usize, addr: u64) -> std::result::Result<u64, u64> {
+    pub(crate) fn mem_read_raw(&mut self, width: usize, addr: u64) -> std::result::Result<u64, u64> {
         // Chip mode: MMIO and the Flash/SRAM regions live inside the chip
         // model, not in the flat RAM array used by the Linux/angel profile.
         if let Some(chip) = &mut self.chip {
@@ -568,7 +595,7 @@ impl Inner {
         }
     }
 
-    fn mem_write_raw(&mut self, width: usize, addr: u64, value: u64) -> std::result::Result<(), u64> {
+    pub(crate) fn mem_write_raw(&mut self, width: usize, addr: u64, value: u64) -> std::result::Result<(), u64> {
         let pte_write = {
             let pg = (addr >> 13) as usize;
             pg < self.pt_pages.len() && self.pt_pages[pg]
@@ -758,19 +785,19 @@ impl Inner {
         Ok(((pte & 0xFFFF_E000) | (vaddr & 0x1FFF)) & M32 as u64)
     }
 
-    fn mem_read(&mut self, width: usize, addr: u64, access: Access) -> std::result::Result<u64, u64> {
+    pub(crate) fn mem_read(&mut self, width: usize, addr: u64, access: Access) -> std::result::Result<u64, u64> {
         let cause = self.access_cause(access);
         let pa = self.translate(addr, access).map_err(|_| cause)?;
         self.mem_read_raw(width, pa).map_err(|_| cause)
     }
 
-    fn mem_write(&mut self, width: usize, addr: u64, value: u64, access: Access) -> std::result::Result<(), u64> {
+    pub(crate) fn mem_write(&mut self, width: usize, addr: u64, value: u64, access: Access) -> std::result::Result<(), u64> {
         let cause = self.access_cause(access);
         let pa = self.translate(addr, access).map_err(|_| cause)?;
         self.mem_write_raw(width, pa, value).map_err(|_| cause)
     }
 
-    fn tick_timer(&mut self) {
+    pub(crate) fn tick_timer(&mut self) {
         if !self.legacy {
             return;
         }
@@ -795,7 +822,8 @@ impl Inner {
     /// Advance chip peripherals and take a pending interrupt as an async trap.
     /// CH32 firmware installs a vector table in `mtvec`; `mcause` carries the
     /// interrupt number with bit 31 set, which the QingKe `irq_handler` decodes.
-    fn tick_chip(&mut self, pc: u64) {
+    #[allow(dead_code)]
+    pub(crate) fn tick_chip(&mut self, pc: u64) {
         let Some(chip) = &mut self.chip else { return };
         chip.tick();
         let Some(irq) = chip.pending_irq() else { return };
@@ -817,7 +845,7 @@ impl Inner {
         self.chip.as_mut().unwrap().clear_pending(irq);
     }
 
-    fn do_mret(&mut self) -> u64 {
+    pub(crate) fn do_mret(&mut self) -> u64 {
         if self.legacy {
             let mut s = self.csr_get(L_STATUS);
             if s & SR_PS != 0 { s |= SR_S } else { s &= !SR_S }
@@ -838,535 +866,62 @@ impl Inner {
     }
 }
 
-fn trap_error() -> mlua::Error {
-    mlua::Error::RuntimeError("weas:trap".to_string())
-}
-
-/// A RISC-V machine whose instruction semantics come from the Lua kernel.
+/// A RISC-V machine executing instructions with the pure-Rust engine.
 pub struct Machine {
-    lua: Lua,
     inner: Rc<RefCell<Inner>>,
-    step_fn: Function,
-    run_fn: Function,
-    x: [u64; 32],
-    pc: u64,
-    /// Rust-side `x`/`pc` changed since the last push into the Lua state.
-    /// The Lua tables are the authoritative register file during stepping;
-    /// avoiding a 32-register round trip on every instruction is essential
-    /// for boot-time performance (24M+ instructions).
-    dirty: bool,
+    cpu: crate::isa::Cpu,
     xlen: u8,
     legacy: bool,
     pub insn_count: usize,
     chip_name: String,
     board_name: Option<String>,
+    /// PC a hart reset (debug module ndmreset / GDB reset) returns to.
+    debug_reset_pc: u64,
 }
 
 impl Machine {
-    pub fn new<P: AsRef<Path>>(kernel_path: P) -> LuaResult<Self> {
+    /// Create a machine.  `kernel_path` selects the ISA profile by file name:
+    /// a path containing "rv64" selects RV64IMAC (angel ABI), otherwise
+    /// RV32IMAC.  Instruction semantics are compiled into Rust, so no Lua
+    /// script is loaded.
+    pub fn new<P: AsRef<Path>>(kernel_path: P) -> Result<Self, String> {
         Self::with_mem_size(kernel_path, 1 << 20)
     }
 
-    pub fn with_mem_size<P: AsRef<Path>>(kernel_path: P, mem_size: usize) -> LuaResult<Self> {
-        let lua = unsafe { Lua::unsafe_new() };
-        let xlen_cell = Rc::new(Cell::new(XLEN32));
-        let legacy_cell = Rc::new(Cell::new(false));
-        let inner = Rc::new(RefCell::new(Inner::new(mem_size, XLEN32)));
-        let g = lua.globals();
-
-        // Register file as an object with methods.  Numeric slots X[0..31]
-        // hold the exact i64 value for the host<->Lua sync path; `read`/`write`
-        // are the only API the kernel scripts use.  `read` returns two 32-bit
-        // halves (lo, hi) so a Lua double never silently rounds a 64-bit
-        // register; `write` accepts (lo[, hi]).  x0 reads as zero and discards
-        // writes.
-        let xt = lua.create_table()?;
-        for i in 0..32i64 {
-            xt.set(i, 0i64)?;
-        }
-        // XLO/XHI hold the exact 32-bit halves; the host sync keeps them in
-        // step with X[i].  X:read/write expose them to the kernel as the
-        // canonical register API (x0 is hardwired to zero).
-        let xlot = lua.create_table()?;
-        let xhit = lua.create_table()?;
-        for i in 0..32i64 {
-            xlot.set(i, 0i64)?;
-            xhit.set(i, 0i64)?;
-        }
-        {
-            let xl_read = xlot.clone();
-            let xh_read = xhit.clone();
-            xt.set(
-                "read",
-                lua.create_function(move |_, (_t, i): (Table, i64)| -> LuaResult<(i64, i64)> {
-                    if i == 0 {
-                        return Ok((0, 0));
-                    }
-                    let lo: i64 = xl_read.get(i)?;
-                    let hi: i64 = xh_read.get(i)?;
-                    Ok((lo, hi))
-                })?,
-            )?;
-            let xl = xlot.clone();
-            let xh = xhit.clone();
-            xt.set(
-                "write",
-                lua.create_function(
-                    move |_, (t, i, lo, hi): (Table, i64, i64, Option<i64>)| -> LuaResult<()> {
-                        if i == 0 {
-                            return Ok(());
-                        }
-                        let lo = lo & M32 as i64;
-                        let hi = hi.unwrap_or(0) & M32 as i64;
-                        xl.set(i, lo)?;
-                        xh.set(i, hi)?;
-                        let raw = (lo as u64) | ((hi as u64) << 32);
-                        t.set(i, raw as i64)?;
-                        Ok(())
-                    },
-                )?,
-            )?;
-        }
-        g.set("X", xt)?;
-        g.set("XLO", xlot)?;
-        g.set("XHI", xhit)?;
-
-        // Floating-point registers hold Lua doubles; FR:read/write hide the
-        // table indexing and give x0-style zero-on-unset semantics.
-        let frt = lua.create_table()?;
-        frt.set(
-            "read",
-            lua.create_function(|_, (t, i): (Table, i64)| -> LuaResult<f64> {
-                Ok(t.get::<f64>(i).unwrap_or(0.0))
-            })?,
-        )?;
-        frt.set(
-            "write",
-            lua.create_function(|_, (t, i, v): (Table, i64, f64)| -> LuaResult<()> {
-                t.set(i, v)?;
-                Ok(())
-            })?,
-        )?;
-        g.set("FR", frt)?;
-        g.set("pc", 0i64)?;
-
-        // `profile` carries xlen and ABI from the kernel script.
-        {
-            let xlen_cell = xlen_cell.clone();
-            let legacy_cell = legacy_cell.clone();
-            let inner = inner.clone();
-            g.set(
-                "profile",
-                lua.create_function(move |lua, t: Table| -> LuaResult<()> {
-                    let x: i64 = t.get("xlen").unwrap_or(32);
-                    let xlen = if x == 64 { XLEN64 } else { XLEN32 };
-                    xlen_cell.set(xlen);
-                    let abi: String = t.get("abi").unwrap_or_default();
-                    let legacy = abi == "angel";
-                    legacy_cell.set(legacy);
-                    inner.borrow_mut().set_legacy(legacy);
-                    // Kernels read `legacy` right after calling profile().
-                    lua.globals().set("legacy", legacy)?;
-                    // The `core` helper object is installed by `require("core").isa{...}`,
-                    // which calls this profile primitive first and then builds `core`
-                    // for `xlen` (see `cores/core.lua`).
-                    Ok(())
-                })?,
-            )?;
-        }
-        // Register the shared ISA module so `require("core")` works inside
-        // the kernel script without touching the filesystem.
-        crate::helpers::register(&lua)?;
-        // tick(pc) — per-instruction host hook used by the batched `run`
-        // entry point injected by the host: services the legacy timer, detects
-        // a wedged PC, and tells Lua to hand control back to the host when a
-        // trap is pending.
-        {
-            let inner = inner.clone();
-            let xlen_cell = xlen_cell.clone();
-            g.set(
-                "tick",
-                lua.create_function(move |_, pc: i64| -> LuaResult<bool> {
-                    let m = if xlen_cell.get() == XLEN64 { M64 } else { M32 as u64 };
-                    let pc = (pc as u64) & m;
-                    let mut i = inner.borrow_mut();
-                    let idle = (pc & 0xFFFF_FFFF) == LEGACY_IDLE_PC;
-                    // Bare-metal firmware legitimately spins in tight loops
-                    // (delay-by-polling a counter, `wfi`, idle `j .`).  The
-                    // legacy idle-PC heuristic would stop the run after 5
-                    // iterations, so it must not apply in chip mode.
-                    if !idle && i.chip.is_none() {
-                        if pc == i.stuck_pc {
-                            i.stuck += 1;
-                            if i.stuck > 4 {
-                                i.halted = true;
-                            }
-                        } else {
-                            i.stuck = 0;
-                            i.stuck_pc = pc;
-                        }
-                    }
-                    if idle {
-                        i.service_console(pc);
-                    }
-                    i.instret += 1;
-                    i.cycle += 1;
-                    i.tick_timer();
-                    if !i.legacy {
-                        i.tick_chip(pc);
-                    }
-                    Ok(i.trap.is_some() || i.halted)
-                })?,
-            )?;
-        }
-
-        // raise(cause)
-        {
-            let inner = inner.clone();
-            let xlen_cell = xlen_cell.clone();
-            g.set(
-                "raise",
-                lua.create_function(move |_, cause: i64| -> LuaResult<()> {
-                    let m = if xlen_cell.get() == XLEN64 { M64 } else { M32 as u64 };
-                    inner.borrow_mut().trap = Some((cause as u64 & m, 0));
-                    Err(trap_error())
-                })?,
-            )?;
-        }
-
-        // set_pc(v)
-        {
-            let xlen_cell = xlen_cell.clone();
-            g.set(
-                "set_pc",
-                lua.create_function(move |lua, v: i64| -> LuaResult<()> {
-                    let m = if xlen_cell.get() == XLEN64 { M64 } else { M32 as u64 };
-                    lua.globals().set("pc", ((v as u64) & m) as i64)?;
-                    Ok(())
-                })?,
-            )?;
-        }
-
-        // mret()
-        {
-            let inner = inner.clone();
-            g.set(
-                "mret",
-                lua.create_function(move |lua, ()| -> LuaResult<()> {
-                    let target = inner.borrow_mut().do_mret();
-                    lua.globals().set("pc", target as i64)?;
-                    Ok(())
-                })?,
-            )?;
-        }
-
-        // wfi()
-        g.set(
-            "wfi",
-            lua.create_function(|_, ()| -> LuaResult<()> { Ok(()) })?,
-        )?;
-
-        // Mem { read(width, addr), write(width, addr, value), fetch(pc), ... }
-        let mem_tbl = lua.create_table()?;
-        {
-            let inner = inner.clone();
-            let xlen_cell = xlen_cell.clone();
-            mem_tbl.set(
-                "read",
-                lua.create_function(
-                    move |_, (_t, width, addr): (Table, i64, i64)| -> LuaResult<i64> {
-                        let mut inner = inner.borrow_mut();
-                        let m = if xlen_cell.get() == XLEN64 { M64 } else { M32 as u64 };
-                        let a = (addr as u64) & m;
-                        match inner.mem_read(width as usize, a, Access::Load) {
-                            Ok(v) => Ok(v as i64),
-                            Err(cause) => {
-                                inner.trap = Some((cause, a));
-                                Err(trap_error())
-                            }
-                        }
-                    },
-                )?,
-            )?;
-        }
-        {
-            // Instruction fetch: 16-bit prefix decides 16/32-bit length, and
-            // the reported trap address stays at the instruction start.
-            let inner = inner.clone();
-            let xlen_cell = xlen_cell.clone();
-            mem_tbl.set(
-                "fetch",
-                lua.create_function(move |_, (_t, addr): (Table, i64)| -> LuaResult<(i64, i64)> {
-                    let mut inner = inner.borrow_mut();
-                    let m = if xlen_cell.get() == XLEN64 { M64 } else { M32 as u64 };
-                    let a = (addr as u64) & m;
-                    inner.exec_pc = a;
-                    inner.cur_pc = a;
-                    let lo = match inner.mem_read(2, a, Access::Exec) {
-                        Ok(v) => (v & 0xFFFF) as u64,
-                        Err(cause) => {
-                            inner.trap = Some((cause, a));
-                            return Err(trap_error());
-                        }
-                    };
-                    if lo & 3 != 3 {
-                        return Ok((lo as i64, 2));
-                    }
-                    let hi = match inner.mem_read(2, a.wrapping_add(2), Access::Load) {
-                        Ok(v) => (v & 0xFFFF) as u64,
-                        Err(cause) => {
-                            inner.trap = Some((cause, a.wrapping_add(2)));
-                            return Err(trap_error());
-                        }
-                    };
-                    Ok(((((hi << 16) | lo) & 0xFFFF_FFFF) as i64, 4))
-                })?,
-            )?;
-        }
-        {
-            let inner = inner.clone();
-            let xlen_cell = xlen_cell.clone();
-            mem_tbl.set(
-                "words64",
-                lua.create_function(
-                    move |lua, (_t, addr): (Table, mlua::Value)| -> LuaResult<(i64, i64)> {
-                        let addr_i64: i64 = match &addr {
-                            mlua::Value::Integer(n) => *n,
-                            mlua::Value::Number(n) => *n as i64,
-                            other => {
-                                let tonum: Function = lua.globals().get("tonumber")?;
-                                let n: f64 = tonum.call(other.clone())?;
-                                n as i64
-                            }
-                        };
-                        let mut inner = inner.borrow_mut();
-                        let m = if xlen_cell.get() == XLEN64 { M64 } else { M32 as u64 };
-                        let a = (addr_i64 as u64) & m;
-                        match inner.mem_read(8, a, Access::Load) {
-                            Ok(v) => Ok(((v & 0xFFFF_FFFF) as i64, ((v >> 32) & 0xFFFF_FFFF) as i64)),
-                            Err(cause) => {
-                                inner.trap = Some((cause, a));
-                                Err(trap_error())
-                            }
-                        }
-                    },
-                )?,
-            )?;
-        }
-        {
-            let inner = inner.clone();
-            let xlen_cell = xlen_cell.clone();
-            mem_tbl.set(
-                "write64",
-                lua.create_function(
-                    move |_, (_t, addr, lo, hi): (Table, i64, i64, i64)| -> LuaResult<()> {
-                        let mut inner = inner.borrow_mut();
-                        let m = if xlen_cell.get() == XLEN64 { M64 } else { M32 as u64 };
-                        let a = (addr as u64) & m;
-                        let v = ((hi as u64) << 32) | (lo as u64 & 0xFFFF_FFFF);
-                        match inner.mem_write(8, a, v, Access::Store) {
-                            Ok(()) => Ok(()),
-                            Err(cause) => {
-                                inner.trap = Some((cause, a));
-                                Err(trap_error())
-                            }
-                        }
-                    },
-                )?,
-            )?;
-        }
-        {
-            let inner = inner.clone();
-            let xlen_cell = xlen_cell.clone();
-            mem_tbl.set(
-                "write",
-                lua.create_function(
-                    move |_, (_t, width, addr, value): (Table, i64, i64, i64)| -> LuaResult<()> {
-                        let mut inner = inner.borrow_mut();
-                        let m = if xlen_cell.get() == XLEN64 { M64 } else { M32 as u64 };
-                        let a = (addr as u64) & m;
-                        let res = inner.mem_write(width as usize, a, (value as u64) & m, Access::Store);
-                        match res {
-                            Ok(()) => Ok(()),
-                            Err(cause) => {
-                                inner.trap = Some((cause, a));
-                                Err(trap_error())
-                            }
-                        }
-                    },
-                )?,
-            )?;
-        }
-        g.set("Mem", mem_tbl)?;
-
-        // Csr { read(n), write(n, v) }
-        let csr_tbl = lua.create_table()?;
-        {
-            let inner = inner.clone();
-            csr_tbl.set(
-                "read",
-                lua.create_function(move |_, (_t, n): (Table, i64)| -> LuaResult<i64> {
-                    let mut inner = inner.borrow_mut();
-                    let res = inner.csr_read(n as u16);
-                    match res {
-                        Ok(v) => Ok(v as i64),
-                        Err(tval) => {
-                            let cause = if inner.legacy {
-                                LEGACY_CAUSE_ILLEGAL
-                            } else {
-                                CAUSE_ILLEGAL as u64
-                            };
-                            inner.trap = Some((cause, tval));
-                            Err(trap_error())
-                        }
-                    }
-                })?,
-            )?;
-        }
-        {
-            let inner = inner.clone();
-            csr_tbl.set(
-                "words64",
-                lua.create_function(move |_, (_t, n): (Table, i64)| -> LuaResult<(i64, i64)> {
-                    let v = inner.borrow().csr_read(n as u16).unwrap_or(0);
-                    Ok(((v & 0xFFFF_FFFF) as i64, ((v >> 32) & 0xFFFF_FFFF) as i64))
-                })?,
-            )?;
-        }
-        {
-            let inner = inner.clone();
-            csr_tbl.set(
-                "write",
-                // Signature: write(n, lo[, hi]).  The rv64 kernel always passes
-                // both halves so no 64-bit value ever passes through a Lua
-                // double; the rv32 kernel passes one 32-bit word.
-                lua.create_function(move |_, (_t, n, lo, hi): (Table, i64, i64, Option<i64>)| -> LuaResult<()> {
-                    let mut raw = lo as u64 & 0xFFFF_FFFF;
-                    if let Some(h) = hi {
-                        raw |= (h as u64 & 0xFFFF_FFFF) << 32;
-                    }
-                    let mut inner = inner.borrow_mut();
-                    let res = inner.csr_write(n as u16, raw);
-                    match res {
-                        Ok(()) => Ok(()),
-                        Err(tval) => {
-                            let cause = if inner.legacy {
-                                LEGACY_CAUSE_ILLEGAL
-                            } else {
-                                CAUSE_ILLEGAL as u64
-                            };
-                            inner.trap = Some((cause, tval));
-                            Err(trap_error())
-                        }
-                    }
-                })?,
-            )?;
-        }
-        g.set("Csr", csr_tbl)?;
-
-        // The kernel script only declares its ISA and instruction table; the
-        // decode/step/disasm engine lives in the shared `core` module.  After
-        // the script registers its insns, ask the module to build the engine
-        // and expose step/isa_count/isa_has/disasm as globals (what the host
-        // loops and tooling consume).
-        let src = std::fs::read_to_string(kernel_path.as_ref())
-            .map_err(|e| mlua::Error::RuntimeError(format!("cannot read kernel: {e}")))?;
-        lua.load(&src).exec()?;
-        lua.load(r#"require("core").install()"#).exec()?;
-
-        // The batched `run(n)` loop is host-provided; it drives the kernel's
-        // step() and calls tick(pc) once per instruction.
-        lua.load(
-            r#"
-            run = function(n)
-              local i = 0
-              while i < n do
-                step()
-                i = i + 1
-                if tick and tick(pc) then break end
-              end
-              return i
-            end
-            "#,
-        )
-        .exec()?;
-
-        let xlen = xlen_cell.get();
-        let legacy = legacy_cell.get();
-        inner.borrow_mut().set_xlen(xlen);
-
-        let isa_count: Function = g.get("isa_count")?;
-        let insn_count: i64 = isa_count.call(())?;
-        let step_fn: Function = g.get("step")?;
-        let run_fn: Function = g.get("run")?;
-
+    pub fn with_mem_size<P: AsRef<Path>>(kernel_path: P, mem_size: usize) -> Result<Self, String> {
+        let name = kernel_path
+            .as_ref()
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let rv64 = name.contains("rv64") || name.contains("RV64");
+        let xlen = if rv64 { XLEN64 } else { XLEN32 };
+        let legacy = rv64; // the rv64imac kernel uses the angel ABI
+        let mut inner = Inner::new(mem_size, xlen);
+        inner.set_legacy(legacy);
+        let insn_count = if rv64 { 141 } else { 92 };
         Ok(Machine {
-            lua,
-            inner,
-            step_fn,
-            run_fn,
-            x: [0; 32],
-            pc: 0,
-            dirty: true,
+            inner: Rc::new(RefCell::new(inner)),
+            cpu: crate::isa::Cpu::new(xlen, legacy),
             xlen,
             legacy,
-            insn_count: insn_count as usize,
+            insn_count,
             chip_name: String::new(),
             board_name: None,
+            debug_reset_pc: 0,
         })
     }
 
-    // ------------------------------------------------------------ state sync
-    fn sync_to_lua(&self) -> LuaResult<()> {
-        let g = self.lua.globals();
-        g.set("pc", self.pc as i64)?;
-        let xt: Table = g.get("X")?;
-        let xlo: Option<Table> = g.get("XLO").ok();
-        let xhi: Option<Table> = g.get("XHI").ok();
-        for i in 0..32 {
-            let v = self.x[i];
-            xt.set(i as i64, v as i64)?;
-            if let (Some(lo), Some(hi)) = (&xlo, &xhi) {
-                lo.set(i as i64, (v & 0xFFFF_FFFF) as i64)?;
-                hi.set(i as i64, (v >> 32) as i64)?;
-            }
+    /// Execute one instruction.
+    pub fn step(&mut self) -> Result<(), String> {
+        if self.inner.borrow().debug_halted {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    fn sync_from_lua(&mut self) -> LuaResult<()> {
-        let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
-        let g = self.lua.globals();
-        let cur_pc: i64 = g.get("pc")?;
-        self.pc = (cur_pc as u64) & m;
-        let xlo: Option<Table> = g.get("XLO").ok();
-        let xhi: Option<Table> = g.get("XHI").ok();
-        if let (Some(lo), Some(hi)) = (&xlo, &xhi) {
-            for i in 0..32 {
-                // Lua only writes registers actually used so far; an unset
-                // half means zero, not a conversion error.
-                let l: i64 = lo.get(i as i64).unwrap_or(0);
-                let h: i64 = hi.get(i as i64).unwrap_or(0);
-                self.x[i] = (((h as u64) << 32) | (l as u64 & 0xFFFF_FFFF)) & m;
-            }
-        } else {
-            let xt: Table = g.get("X")?;
-            for i in 0..32 {
-                let v: i64 = xt.get(i as i64).unwrap_or(0);
-                self.x[i] = (v as u64) & m;
-            }
-        }
-        Ok(())
-    }
-
-    // ------------------------------------------------------------- execution
-    pub fn step(&mut self) -> LuaResult<()> {
-        // Console input is delivered the same way as in the batched path: as a
-        // host interrupt taken *instead of* the instruction at the idle PC.
         if self.legacy {
-            let raised = self.inner.borrow_mut().service_console(self.pc);
+            let raised = self.inner.borrow_mut().service_console(self.cpu.pc);
             if raised {
-                let fault_pc = self.pc;
+                let fault_pc = self.cpu.pc;
                 self.handle_legacy_trap(LEGACY_CAUSE_HOST, 0, fault_pc);
                 let mut inner = self.inner.borrow_mut();
                 inner.instret += 1;
@@ -1375,90 +930,74 @@ impl Machine {
                 return Ok(());
             }
         }
-        let (trace_regs, trace_pc) = {
-            let inner = self.inner.borrow();
-            (
-                !inner.trace_pcs.is_empty() || inner.trace_rng.is_some() || inner.trace_wr.is_some(),
-                inner.trace_htif || inner.trace_wr.is_some() || inner.trace_rng.is_some(),
-            )
-        };
-        self.sync_to_lua()?;
-        self.dirty = false;
-        let fault_pc = self.pc;
+        let fault_pc = self.cpu.pc;
         {
             let mut inner = self.inner.borrow_mut();
-            if trace_pc {
-                inner.cur_pc = self.pc;
+            if inner.trace_htif || inner.trace_wr.is_some() || inner.trace_rng.is_some() {
+                inner.cur_pc = self.cpu.pc;
             }
-            if trace_regs && inner.trace_wr.is_some() {
-                inner.cur_regs = self.x;
+            if inner.trace_wr.is_some() {
+                inner.cur_regs = self.cpu.x;
             }
-            if !inner.trace_pcs.is_empty() && inner.trace_pcs.contains(&self.pc) {
-                let r = &self.x;
+            if !inner.trace_pcs.is_empty() && inner.trace_pcs.contains(&self.cpu.pc) {
+                let r = &self.cpu.x;
                 eprintln!(
                     "TRACE pc=0x{:016X} instret={} ra={:016X} sp={:016X} a0={:016X} a1={:016X} a2={:016X} a3={:016X} a4={:016X} a5={:016X} a6={:016X} a7={:016X} s2={:016X} s3={:016X} s4={:016X}",
-                    self.pc, inner.instret, r[1], r[2], r[10], r[11], r[12], r[13], r[14], r[15], r[16], r[17], r[18], r[19], r[20]
+                    self.cpu.pc, inner.instret, r[1], r[2], r[10], r[11], r[12], r[13], r[14], r[15], r[16], r[17], r[18], r[19], r[20]
                 );
             }
             if let Some((lo, hi)) = inner.trace_rng {
                 let n = inner.instret;
                 if n >= lo && n <= hi {
-                    let pa = (self.pc & 0x7FFF_FFFF) as usize;
+                    let pa = (self.cpu.pc & 0x7FFF_FFFF) as usize;
                     let insn = if pa + 4 <= inner.mem.len() {
-                        u32::from_le_bytes([
-                            inner.mem[pa],
-                            inner.mem[pa + 1],
-                            inner.mem[pa + 2],
-                            inner.mem[pa + 3],
-                        ])
-                    } else {
-                        0
-                    };
-                    let mut s = format!("STEP n={} pc=0x{:016X} insn=0x{:08X}", n, self.pc, insn);
-                    for i in 1..32 {
-                        s.push_str(&format!(" x{}=0x{:X}", i, self.x[i]));
-                    }
+                        u32::from_le_bytes([inner.mem[pa], inner.mem[pa + 1], inner.mem[pa + 2], inner.mem[pa + 3]])
+                    } else { 0 };
+                    let mut s = format!("STEP n={} pc=0x{:016X} insn=0x{:08X}", n, self.cpu.pc, insn);
+                    for i in 1..32 { s.push_str(&format!(" x{}=0x{:X}", i, self.cpu.x[i])); }
                     eprintln!("{s}");
                 }
             }
         }
-        let res = self.step_fn.call::<()>(());
-        // Single-step path keeps the Rust mirror of the register file exact:
-        // it is pushed back into Lua at the start of the next instruction.
-        self.sync_from_lua()?;
-        let trap = {
+        let res = {
+            let mut inner = self.inner.borrow_mut();
+            crate::isa::step(&mut self.cpu, &mut inner)
+        };
+        let (trap, exec_pc) = {
             let mut inner = self.inner.borrow_mut();
             inner.tick_timer();
-            inner.trap.take()
-        };
-        if let Err(e) = res {
-            if trap.is_none() {
-                return Err(e);
+            // A synchronous exception from `isa::step` always wins.  If none
+            // was raised, advance the chip's counter-based peripherals and let
+            // a pending PFIC interrupt become an asynchronous trap.  Without
+            // this, SysTick/TIM/DMA firmware spins forever in its wait loop.
+            if !self.legacy && inner.chip.is_some() && inner.trap.is_none() {
+                inner.tick_chip(self.cpu.pc);
             }
+            (inner.trap.take(), inner.exec_pc)
+        };
+        if res.is_err() && trap.is_none() {
+            return Err("instruction raised without trap".to_string());
         }
         if let Some((cause, tval)) = trap {
             {
                 let inner = self.inner.borrow();
                 if let Some(filter) = &inner.trace_trap {
                     let user = inner.csr_get(L_STATUS) & SR_S == 0;
-                    let want = match filter.as_str() {
-                        "user" => user,
-                        "own" => !user,
-                        _ => true,
-                    };
+                    let want = match filter.as_str() { "user" => user, "own" => !user, _ => true };
                     if want {
                         eprintln!(
                             "TRAP pc=0x{:016X} cause=0x{:X} tval=0x{:X} user={} instret={}",
-                            fault_pc,
-                            cause,
-                            tval,
-                            user as u8,
-                            inner.instret
+                            fault_pc.max(exec_pc), cause, tval, user as u8, inner.instret
                         );
                     }
                 }
             }
-            if self.legacy {
+            if !self.legacy && cause == 3 && self.debug_ebreak_enabled() {
+                // `ebreak` with dcsr.ebreak{m,s,u}=1 enters Debug Mode instead
+                // of raising a breakpoint trap.  This is how OpenOCD/GDB
+                // software breakpoints stop the hart.
+                self.debug_enter(1, fault_pc);
+            } else if self.legacy {
                 self.handle_legacy_trap(cause, tval, fault_pc);
             } else {
                 self.handle_trap(cause, tval, fault_pc);
@@ -1470,60 +1009,27 @@ impl Machine {
         Ok(())
     }
 
-    /// Execute up to `n` instructions inside a single host->Lua call.  The Lua
-    /// side loops over `step()` and calls back into `tick()` once per
-    /// instruction (timer service, halt detection); it returns early whenever
-    /// the host has to take over (pending trap or halted PC).
-    pub fn run_chunk(&mut self, n: usize) -> LuaResult<usize> {
-        if self.dirty {
-            // Only PC: the Lua tables own the register file while batching, and
-            // pushing the stale Rust mirror would clobber it.
-            self.sync_pc_to_lua()?;
-            self.dirty = false;
-        }
-        // Count executed instructions through `instret` (bumped by the Lua-side
-        // `tick` hook): when an instruction raises, the Lua call unwinds and
-        // cannot return a count, but the work done still has to be accounted.
+    /// Execute up to `n` instructions, returning how many actually ran.
+    pub fn run_chunk(&mut self, n: usize) -> Result<usize, String> {
         let before = self.inner.borrow().instret;
-        let res = self.run_fn.call::<i64>(n as i64);
-        let (trap, exec_pc, after) = {
-            let mut inner = self.inner.borrow_mut();
-            (inner.trap.take(), inner.exec_pc, inner.instret)
-        };
-        let steps = (after - before) as usize;
-        if let Err(e) = res {
-            if trap.is_none() {
-                return Err(e);
+        let mut done = 0usize;
+        for _ in 0..n {
+            {
+                let inner = self.inner.borrow();
+                if inner.halted || inner.debug_halted {
+                    break;
+                }
             }
+            self.step()?;
+            done += 1;
+            if self.inner.borrow().trap.is_some() { break; }
         }
-        let cur_pc: i64 = self.lua.globals().get("pc")?;
-        let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
-        self.pc = (cur_pc as u64) & m;
-        if let Some((cause, tval)) = trap {
-            // A timer interrupt lands between instructions: resume at the
-            // instruction that did not run yet.  Synchronous traps report the
-            // instruction that faulted.
-            // Report the instruction that was executing when the trap was
-            // detected, matching the single-step path: `exec_pc` is refreshed
-            // by every instruction fetch.
-            let fault_pc = exec_pc;
-
-            if self.legacy {
-                self.handle_legacy_trap(cause, tval, fault_pc);
-            } else {
-                self.handle_trap(cause, tval, fault_pc);
-            }
-        }
-        Ok(steps)
+        let _ = before;
+        Ok(done)
     }
 
-    /// True once the program counter has stopped advancing (idle/wedge).
-    pub fn halted(&self) -> bool {
-        self.inner.borrow().halted
-    }
+    pub fn halted(&self) -> bool { self.inner.borrow().halted }
 
-    /// Forward the host's stdin to the guest console.  Bytes are queued and
-    /// delivered from the idle loop via a host interrupt (see `tick`).
     pub fn enable_console(&mut self) {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1534,107 +1040,257 @@ impl Machine {
             loop {
                 match lock.read(&mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if tx.send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
+                    Ok(n) => { if tx.send(buf[..n].to_vec()).is_err() { break; } }
                 }
             }
         });
         self.inner.borrow_mut().con_rx = Some(rx);
     }
 
-    pub fn run(&mut self, n: usize) -> LuaResult<()> {
-        for _ in 0..n {
-            self.step()?;
-        }
+    pub fn run(&mut self, n: usize) -> Result<(), String> {
+        for _ in 0..n { self.step()?; }
         Ok(())
     }
 
-    /// Developer micro-benchmark for the per-instruction host callbacks.
-    /// Invoked through `weas-sim --bench N`.
-    pub fn bench(&mut self, n: usize) -> LuaResult<()> {
+    /// Developer micro-benchmark for the pure-Rust engine.
+    pub fn bench(&mut self, n: usize) -> Result<(), String> {
         use std::time::Instant;
         let report = |what: &str, t: std::time::Duration, n: usize| {
-            println!(
-                "{what:<24} {n:>9} calls  {:>8.1} ns/call  ({:?})",
-                t.as_nanos() as f64 / n as f64,
-                t
-            );
+            println!("{what:<24} {n:>9} calls  {:>8.1} ns/call  ({:?})", t.as_nanos() as f64 / n as f64, t);
         };
-        let st: String = self
-            .lua
-            .load("local ok, j = pcall(require, 'jit'); return ok and tostring(j.status()) or 'no jit'")
-            .eval()?;
-        println!("lua engine: {st}");
-        let g = self.lua.globals();
-        let mem: Table = g.get("Mem")?;
-        let read: Function = mem.get("read")?;
-        let write: Function = mem.get("write")?;
-        let tick: Option<Function> = g.get("tick").ok();
-
-        let pc: i64 = 0x1000;
-        let t = Instant::now();
-        for _ in 0..n {
-            let _: i64 = read.call((&mem, 2i64, pc, "exec"))?;
-        }
-        report("Mem:read(exec)", t.elapsed(), n);
-
-        let t = Instant::now();
-        for _ in 0..n {
-            let _: i64 = read.call((&mem, 4i64, pc, "load"))?;
-        }
-        report("Mem:read(load)", t.elapsed(), n);
-
-        let t = Instant::now();
-        for _ in 0..n {
-            write.call::<()>((&mem, 1i64, pc, 0x41i64))?;
-        }
-        report("Mem:write", t.elapsed(), n);
-
-        if let Some(tick) = tick {
-            let t = Instant::now();
-            for _ in 0..n {
-                let _: bool = tick.call(pc)?;
-            }
-            report("tick", t.elapsed(), n);
-        }
-
-        // Boundary costs: Rust->Lua call into an empty function, and a Lua->host
-        // callback (set_pc) that only stores a value.
-        let nop: Function = self.lua.load("return function() end").eval()?;
-        let t = Instant::now();
-        for _ in 0..n {
-            nop.call::<()>(())?;
-        }
-        report("empty Lua call", t.elapsed(), n);
-        let set_pc: Function = g.get("set_pc")?;
-        let t = Instant::now();
-        for _ in 0..n {
-            set_pc.call::<()>(0i64)?;
-        }
-        report("set_pc callback", t.elapsed(), n);
-
-        // Full interpreter turn: a `jal x0, 0` at address 0 loops on itself.
+        println!("engine: rust (no lua)");
+        let saved_pc = self.cpu.pc;
+        let saved_word = {
+            let inner = self.inner.borrow();
+            let a = 0usize;
+            if a + 4 <= inner.mem.len() {
+                Some((inner.mem[a], inner.mem[a + 1], inner.mem[a + 2], inner.mem[a + 3]))
+            } else { None }
+        };
         {
             let mut inner = self.inner.borrow_mut();
             inner.mem[..4].copy_from_slice(&0x0000_006Fu32.to_le_bytes());
         }
-        self.pc = 0;
-        self.dirty = true;
-        self.sync_pc_to_lua()?;
-        self.dirty = false;
+        self.cpu.pc = 0;
         let t = Instant::now();
         let mut done = 0usize;
-        while done < n {
-            match self.step_fn.call::<()>(()) {
-                Ok(()) => done += 1,
-                Err(_) => break,
+        for _ in 0..n {
+            let mut inner = self.inner.borrow_mut();
+            if crate::isa::step(&mut self.cpu, &mut inner).is_ok() { done += 1; } else { break; }
+            inner.trap = None;
+        }
+        report("step() (rust)", t.elapsed(), done.max(1));
+        if let Some(w) = saved_word {
+            let mut inner = self.inner.borrow_mut();
+            inner.mem[..4].copy_from_slice(&[w.0, w.1, w.2, w.3]);
+        }
+        self.cpu.pc = saved_pc;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------- core debug API
+
+    /// Set the address a hart reset (debug module ndmreset / GDB reset)
+    /// returns to.  Normally the firmware entry point.
+    pub fn set_debug_reset_pc(&mut self, pc: u64) {
+        self.debug_reset_pc = pc;
+    }
+
+    /// Core halt state (Debug Mode).
+    pub fn debug_halted(&self) -> bool {
+        self.inner.borrow().debug_halted
+    }
+
+    /// Current PC as seen by a debugger (`pc` while running, `dpc` while
+    /// halted, so a debugger reading pc gets the resume address).
+    pub fn debug_pc(&self) -> u64 {
+        let inner = self.inner.borrow();
+        if inner.debug_halted {
+            inner.csr_get(CSR_DPC) & self.cpu.mask()
+        } else {
+            self.cpu.pc & self.cpu.mask()
+        }
+    }
+
+    fn debug_ebreak_enabled(&self) -> bool {
+        let inner = self.inner.borrow();
+        let dcsr = inner.csr_get(CSR_DCSR);
+        match inner.priv_mode & 3 {
+            3 => dcsr & (1 << 15) != 0,
+            1 => dcsr & (1 << 13) != 0,
+            0 => dcsr & (1 << 12) != 0,
+            _ => false,
+        }
+    }
+
+    /// Enter Debug Mode with `cause` and `pc` saved to dpc.
+    pub fn debug_enter(&mut self, cause: u64, pc: u64) {
+        let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
+        let pc = pc & !1 & m;
+        self.cpu.pc = pc;
+        let mut inner = self.inner.borrow_mut();
+        inner.debug_halted = true;
+        inner.trap = None;
+        let prv = inner.priv_mode & 3;
+        let mut dcsr = inner.csr_get(CSR_DCSR);
+        dcsr &= !((0x7u64 << 6) | 3);
+        dcsr = (dcsr & !DCSR_XDEBUGVER) | DCSR_XDEBUGVER;
+        dcsr |= ((cause & 7) << 6) | prv;
+        inner.csr_set(CSR_DCSR, dcsr & m);
+        inner.csr_set(CSR_DPC, pc & m);
+    }
+
+    /// Halt the hart (debugger halt request, cause 3).  No-op if halted.
+    pub fn debug_halt(&mut self, cause: u64) {
+        if self.debug_halted() {
+            return;
+        }
+        let pc = self.cpu.pc;
+        self.debug_enter(cause, pc);
+    }
+
+    /// Resume from dpc.
+    pub fn debug_resume(&mut self) {
+        let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
+        let mut inner = self.inner.borrow_mut();
+        let dpc = inner.csr_get(CSR_DPC) & m;
+        self.cpu.pc = dpc;
+        inner.debug_halted = false;
+        inner.trap = None;
+    }
+
+    /// Execute exactly one instruction while halted, then re-enter Debug Mode
+    /// with dcsr.cause = 4 (single step).
+    pub fn debug_step_once(&mut self) -> Result<(), String> {
+        {
+            let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
+            let mut inner = self.inner.borrow_mut();
+            if !inner.debug_halted {
+                return Err("hart is not halted".to_string());
+            }
+            // Resume PC authority is dpc (a debugger may have just written it).
+            self.cpu.pc = inner.csr_get(CSR_DPC) & m;
+            inner.debug_halted = false;
+            inner.trap = None;
+        }
+        let res = self.step();
+        if !self.inner.borrow().debug_halted {
+            let pc = self.cpu.pc;
+            self.debug_enter(4, pc);
+        }
+        res
+    }
+
+    pub fn debug_read_gpr(&mut self, reg: usize) -> u64 {
+        if reg == 0 || reg >= 32 {
+            return 0;
+        }
+        self.cpu.x[reg] & self.cpu.mask()
+    }
+
+    pub fn debug_write_gpr(&mut self, reg: usize, value: u64) {
+        if reg == 0 || reg >= 32 {
+            return;
+        }
+        let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
+        self.cpu.x[reg] = value & m;
+    }
+
+    pub fn debug_read_csr(&mut self, csr: u16) -> Option<u64> {
+        self.inner.borrow().csr_read(csr).ok()
+    }
+
+    pub fn debug_write_csr(&mut self, csr: u16, value: u64) -> bool {
+        self.inner.borrow_mut().csr_write(csr, value).is_ok()
+    }
+
+    /// Physical memory read through the chip bus / flat RAM (no MMU), used by
+    /// the debug module SBA and the GDB stub.
+    pub fn debug_read_mem(&mut self, addr: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut inner = self.inner.borrow_mut();
+        let mut i = 0usize;
+        while i < len {
+            let a = addr.wrapping_add(i as u64);
+            let width = if a & 7 == 0 && i + 8 <= len {
+                8
+            } else if a & 3 == 0 && i + 4 <= len {
+                4
+            } else if a & 1 == 0 && i + 2 <= len {
+                2
+            } else {
+                1
+            };
+            match inner.mem_read_raw(width, a) {
+                Ok(v) => {
+                    for k in 0..width {
+                        out[i + k] = (v >> (8 * k)) as u8;
+                    }
+                    i += width;
+                }
+                Err(_) => {
+                    out[i] = 0;
+                    i += 1;
+                }
             }
         }
-        report("step() (host callback)", t.elapsed(), done.max(1));
-        Ok(())
+        out
+    }
+
+    /// Physical memory write through the chip bus / flat RAM.
+    pub fn debug_write_mem(&mut self, addr: u64, data: &[u8]) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let mut i = 0usize;
+        let mut ok = true;
+        while i < data.len() {
+            let a = addr.wrapping_add(i as u64);
+            let width = if a & 7 == 0 && i + 8 <= data.len() {
+                8
+            } else if a & 3 == 0 && i + 4 <= data.len() {
+                4
+            } else if a & 1 == 0 && i + 2 <= data.len() {
+                2
+            } else {
+                1
+            };
+            let mut v = 0u64;
+            for k in 0..width {
+                v |= (data[i + k] as u64) << (8 * k);
+            }
+            if inner.mem_write_raw(width, a, v).is_err() {
+                ok = false;
+            }
+            i += width;
+        }
+        ok
+    }
+
+    /// Hart reset requested by the debug module's ndmreset bit.
+    pub fn debug_reset_hart(&mut self) {
+        let reset_pc = self.debug_reset_pc;
+        let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
+        for r in self.cpu.x.iter_mut() {
+            *r = 0;
+        }
+        for f in self.cpu.f.iter_mut() {
+            *f = 0;
+        }
+        self.cpu.reservation = None;
+        self.cpu.pc = reset_pc & !1 & m;
+        let mut inner = self.inner.borrow_mut();
+        inner.debug_halted = false;
+        inner.trap = None;
+        inner.priv_mode = 3;
+        for c in [
+            CSR_MSTATUS, CSR_MIE, CSR_MTVEC, CSR_MSCRATCH, CSR_MEPC, CSR_MCAUSE, CSR_MTVAL,
+            CSR_MIP, CSR_FCSR, CSR_FFLAGS, CSR_FRM,
+        ] {
+            inner.csr_set(c, 0);
+        }
+        inner.csr_set(CSR_DCSR, DCSR_XDEBUGVER);
+        inner.csr_set(CSR_DPC, reset_pc & !1 & m);
+        inner.csr_set(CSR_DSCRATCH0, 0);
+        inner.csr_set(CSR_DSCRATCH1, 0);
     }
 
     pub fn handle_trap(&mut self, cause: u64, tval: u64, fault_pc: u64) {
@@ -1650,80 +1306,46 @@ impl Machine {
         inner.csr_set(CSR_MSTATUS, s & m);
         inner.priv_mode = 3;
         let mtvec = inner.csr_get(CSR_MTVEC);
-        self.pc = if inner.chip.is_some() && mtvec & 3 == 3 {
-            // QingKe V4F vector mode 3: the table at mtvec.base holds 32-bit
-            // handler *addresses*, not RISC-V jump instructions. Standard
-            // vectored mode (bit0 only) keeps the ISA semantics.
+        self.cpu.pc = if inner.chip.is_some() && mtvec & 3 == 3 {
             let entry = (mtvec & !3) + ((cause & 0x7F) << 2);
             inner.mem_read_raw(4, entry & m).unwrap_or(0) & m
         } else if cause & 0x8000_0000_0000_0000 != 0 && mtvec & 1 != 0 {
-            // Standard RISC-V vectored interrupt: instructions at base+4*cause.
             ((mtvec & !3) + ((cause & 0x7F) << 2)) & m
         } else {
             mtvec & !3 & m
         };
-        self.dirty = true;
     }
 
     fn handle_legacy_trap(&mut self, cause: u64, tval: u64, fault_pc: u64) {
-        // STATUS/CAUSE are 32-bit in the angel ABI, but EPC/BADVADDR/PC are
-        // sign-extended 64-bit addresses; truncating them loses the high half.
         let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
         let sm = M32 as u64;
-        // The 3.4 kernel's handle_exception swaps a4 with SUP1 and expects the
-        // scratch slot to hold a kernel stack pointer.  Nothing writes SUP1
-        // during early boot, so the first trap would otherwise swap in 0 and
-        // the handler would store to a bogus address, trapping forever.  Seed
-        // it from SUP0 (init_task) or, before that is initialised, from the
-        // guest's current sp.
         let (sup0, sup1) = {
             let i = self.inner.borrow();
             (i.csr_get(0x500), i.csr_get(0x501))
         };
         if sup1 < 0x1000 {
             let mut seed = sup0;
-            if seed < 0x1000 {
-                if self.sync_from_lua().is_ok() {
-                    seed = self.x[2];
-                }
-            }
-            if seed >= 0x1000 {
-                self.inner.borrow_mut().csr_set(0x501, seed);
-            }
+            if seed < 0x1000 { seed = self.cpu.x[2]; }
+            if seed >= 0x1000 { self.inner.borrow_mut().csr_set(0x501, seed); }
         }
         let mut inner = self.inner.borrow_mut();
         if inner.trace_htif {
-            eprintln!(
-                "LEGACYTRAP pc=0x{:016X} cause=0x{:X} tval=0x{:X} evec=0x{:X} status=0x{:X}",
-                fault_pc,
-                cause,
-                tval,
-                inner.csr_get(L_EVEC),
-                inner.csr_get(L_STATUS)
-            );
+            eprintln!("LEGACYTRAP pc=0x{:016X} cause=0x{:X} tval=0x{:X} evec=0x{:X} status=0x{:X}",
+                fault_pc, cause, tval, inner.csr_get(L_EVEC), inner.csr_get(L_STATUS));
         }
         let status = inner.csr_get(L_STATUS);
         let mut s = status & !(SR_S | SR_PS | SR_EI | SR_PEI);
-        if status & SR_S != 0 {
-            s |= SR_PS;
-        }
-        if status & SR_EI != 0 {
-            s |= SR_PEI;
-        }
+        if status & SR_S != 0 { s |= SR_PS; }
+        if status & SR_EI != 0 { s |= SR_PEI; }
         s |= SR_S;
         inner.csr_set(L_STATUS, s & sm);
         inner.csr_set(L_EPC, fault_pc & m);
         inner.csr_set(L_CAUSE, cause & m);
-        if matches!(cause & 0x7FFF_FFFF, 8..=11) {
-            inner.csr_set(L_BADVADDR, tval & m);
-        }
-        self.pc = inner.csr_get(L_EVEC) & m;
-        self.dirty = true;
+        if matches!(cause & 0x7FFF_FFFF, 8..=11) { inner.csr_set(L_BADVADDR, tval & m); }
+        self.cpu.pc = inner.csr_get(L_EVEC) & m;
     }
 
     // --------------------------------------------------------------- helpers
-    /// Load a chip definition script and assemble the chip model from it.
-    /// Must be called before loading the firmware.
     pub fn set_chip(&mut self, script: &str) -> Result<(), String> {
         let def = crate::defs::load_chip(script)?;
         self.set_chip_def(def)
@@ -1736,28 +1358,18 @@ impl Machine {
         {
             let mut inner = self.inner.borrow_mut();
             inner.chip = Some(crate::chip::Chip::from_def(def));
-            for csr in vendor_csrs {
-                inner.csr_set(csr, 0);
-            }
+            for csr in vendor_csrs { inner.csr_set(csr, 0); }
         }
         self.set_pc64(reset_pc);
         self.chip_name = name;
         Ok(())
     }
 
-    /// Load a board netlist script and assemble everything it references.
-    ///
-    /// A board is the single entry point: its `chip` field names the chip
-    /// definition script, which in turn carries the memory map, peripherals,
-    /// IRQs and vendor CSRs. Passing only a board script is therefore enough
-    /// to run firmware; an explicit `--chip` is still honoured and validated.
     pub fn set_board(&mut self, script: &str) -> Result<(), String> {
         let def = crate::defs::load_board(script)?;
         let name = def.name.clone();
         if self.inner.borrow().chip.is_none() {
             let Some(chip) = def.chip.as_deref() else {
-                // Chip-less boards are legacy profiles (e.g. Linux/HTIF):
-                // kernel, memory and console are configured by the board.
                 self.board_name = Some(name);
                 return Ok(());
             };
@@ -1768,12 +1380,8 @@ impl Machine {
         if let Some(chip) = def.chip.as_deref() {
             let current = self.inner.borrow().chip.as_ref().unwrap().name().to_string();
             if !current.eq_ignore_ascii_case(chip)
-                && !current.eq_ignore_ascii_case(&format!("{chip}vct6"))
-            {
-                return Err(format!(
-                    "board `{}` expects chip `{}` but `{}` is loaded",
-                    def.name, chip, current
-                ));
+                && !current.eq_ignore_ascii_case(&format!("{chip}vct6")) {
+                return Err(format!("board `{}` expects chip `{}` but `{}` is loaded", def.name, chip, current));
             }
         }
         if def.chip.is_some() {
@@ -1789,174 +1397,65 @@ impl Machine {
         Ok(())
     }
 
-    pub fn has_chip(&self) -> bool {
-        self.inner.borrow().chip.is_some()
-    }
-
-    pub fn chip_name(&self) -> &str {
-        &self.chip_name
-    }
-
-    pub fn board_name(&self) -> Option<&str> {
-        self.board_name.as_deref()
-    }
+    pub fn has_chip(&self) -> bool { self.inner.borrow().chip.is_some() }
+    pub fn chip_name(&self) -> &str { &self.chip_name }
+    pub fn board_name(&self) -> Option<&str> { self.board_name.as_deref() }
 
     pub fn board_leds(&self) -> Vec<(String, bool)> {
-        self.inner
-            .borrow()
-            .chip
-            .as_ref()
-            .map(|c| c.board_leds())
-            .unwrap_or_default()
+        self.inner.borrow().chip.as_ref().map(|c| c.board_leds()).unwrap_or_default()
     }
 
     pub fn board_set_button(&mut self, name: &str, pressed: bool) -> Result<(), String> {
         let mut inner = self.inner.borrow_mut();
-        let chip = inner
-            .chip
-            .as_mut()
-            .ok_or_else(|| "no chip loaded".to_string())?;
+        let chip = inner.chip.as_mut().ok_or_else(|| "no chip loaded".to_string())?;
         chip.board_set_button(name, pressed)
     }
 
-    /// Transmitted bytes from the console UART, for diagnostics/tests.
     pub fn chip_tx_bytes(&self) -> Vec<u8> {
         self.inner.borrow().chip.as_ref().map(|c| c.tx_bytes().to_vec()).unwrap_or_default()
     }
 
-    /// Lowest enabled PFIC interrupt currently pending, for board-level tests.
     pub fn chip_pending_irq(&self) -> Option<u32> {
-        self.inner
-            .borrow()
-            .chip
-            .as_ref()
-            .and_then(|c| c.pending_irq())
+        self.inner.borrow().chip.as_ref().and_then(|c| c.pending_irq())
     }
 
-    /// Advance one chip tick without executing an instruction, for peripheral
-    /// regression tests (timer/DMA/EXTI).
     pub fn chip_tick(&mut self) -> Option<u32> {
-        self.inner
-            .borrow_mut()
-            .chip
-            .as_mut()
-            .and_then(|c| c.tick())
+        self.inner.borrow_mut().chip.as_mut().and_then(|c| c.tick())
     }
 
-    /// Clear a PFIC pending bit, for interrupt edge regression tests.
     pub fn chip_clear_irq(&mut self, irq: u32) {
-        if let Some(chip) = self.inner.borrow_mut().chip.as_mut() {
-            chip.clear_pending(irq);
-        }
+        if let Some(chip) = self.inner.borrow_mut().chip.as_mut() { chip.clear_pending(irq); }
     }
 
-    pub fn xlen(&self) -> u8 {
-        self.xlen
-    }
+    pub fn xlen(&self) -> u8 { self.xlen }
+    pub fn is_legacy(&self) -> bool { self.legacy }
 
-    pub fn is_legacy(&self) -> bool {
-        self.legacy
-    }
-
-    /// Pull the register file back from Lua when the host has not touched it
-    /// since the last step (the Lua tables are authoritative while running).
-    /// Push only the program counter into the Lua state.
-    fn sync_pc_to_lua(&self) -> LuaResult<()> {
-        let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
-        self.lua.globals().set("pc", (self.pc & m) as i64)
-    }
-
-    fn refresh_regs(&mut self) {
-        if !self.dirty {
-            let _ = self.sync_from_lua();
-        }
-    }
-
-    pub fn get_reg(&mut self, i: usize) -> u32 {
-        self.refresh_regs();
-        self.x[i] as u32
-    }
-
-    pub fn get_reg64(&mut self, i: usize) -> u64 {
-        self.refresh_regs();
-        self.x[i]
-    }
-
-    pub fn set_reg(&mut self, i: usize, v: u32) {
-        self.x[i] = v as u64;
-        self.dirty = true;
-    }
-
-    pub fn set_reg64(&mut self, i: usize, v: u64) {
-        let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
-        self.x[i] = v & m;
-        self.dirty = true;
-    }
+    pub fn get_reg(&mut self, i: usize) -> u32 { self.cpu.x[i] as u32 }
+    pub fn get_reg64(&mut self, i: usize) -> u64 { self.cpu.x[i] & self.cpu.mask() }
+    pub fn set_reg(&mut self, i: usize, v: u32) { self.cpu.x[i] = v as u64 & self.cpu.mask(); }
+    pub fn set_reg64(&mut self, i: usize, v: u64) { self.cpu.x[i] = v & self.cpu.mask(); }
 
     pub fn signed_reg(&mut self, i: usize) -> i64 {
-        self.refresh_regs();
-        let v = self.x[i] as u32;
-        if v & 0x8000_0000 != 0 {
-            v as i64 - 0x1_0000_0000
-        } else {
-            v as i64
-        }
+        let v = self.cpu.x[i] as u32;
+        if v & 0x8000_0000 != 0 { v as i64 - 0x1_0000_0000 } else { v as i64 }
     }
 
-    pub fn pc(&self) -> u32 {
-        self.pc as u32
-    }
+    pub fn pc(&self) -> u32 { self.cpu.pc as u32 }
+    pub fn pc64(&self) -> u64 { self.cpu.pc }
+    pub fn set_pc(&mut self, v: u32) { self.cpu.pc = v as u64 & self.cpu.mask(); }
+    pub fn set_pc64(&mut self, v: u64) { self.cpu.pc = v & self.cpu.mask(); }
 
-    pub fn pc64(&self) -> u64 {
-        self.pc
-    }
+    pub fn instret(&self) -> u64 { self.inner.borrow().instret }
+    pub fn csr(&self, n: u16) -> u32 { self.inner.borrow().csr_read(n).unwrap_or(0) as u32 }
+    pub fn csr64(&self, n: u16) -> u64 { self.inner.borrow().csr_read(n).unwrap_or(0) }
+    pub fn set_csr(&mut self, n: u16, v: u32) { let _ = self.inner.borrow_mut().csr_write(n, v as u64); }
+    pub fn set_csr64(&mut self, n: u16, v: u64) { let _ = self.inner.borrow_mut().csr_write(n, v); }
 
-    pub fn set_pc(&mut self, v: u32) {
-        self.pc = v as u64;
-        self.dirty = true;
-    }
+    pub fn mem(&self) -> Vec<u8> { self.inner.borrow().mem.clone() }
+    pub fn mem_byte(&self, addr: u32) -> u8 { self.mem_read_bytes64(addr as u64, 1).first().copied().unwrap_or(0) }
 
-    pub fn set_pc64(&mut self, v: u64) {
-        let m = if self.xlen == XLEN64 { M64 } else { M32 as u64 };
-        self.pc = v & m;
-        self.dirty = true;
-    }
+    pub fn mem_write_bytes(&mut self, addr: u32, data: &[u8]) { self.mem_write_bytes64(addr as u64, data); }
 
-    pub fn instret(&self) -> u64 {
-        self.inner.borrow().instret
-    }
-
-    pub fn csr(&self, n: u16) -> u32 {
-        self.inner.borrow().csr_read(n).unwrap_or(0) as u32
-    }
-
-    pub fn csr64(&self, n: u16) -> u64 {
-        self.inner.borrow().csr_read(n).unwrap_or(0)
-    }
-
-    pub fn set_csr(&mut self, n: u16, v: u32) {
-        let _ = self.inner.borrow_mut().csr_write(n, v as u64);
-    }
-
-    pub fn set_csr64(&mut self, n: u16, v: u64) {
-        let _ = self.inner.borrow_mut().csr_write(n, v);
-    }
-
-    pub fn mem(&self) -> Vec<u8> {
-        self.inner.borrow().mem.clone()
-    }
-
-    pub fn mem_byte(&self, addr: u32) -> u8 {
-        self.mem_read_bytes64(addr as u64, 1).first().copied().unwrap_or(0)
-    }
-
-    pub fn mem_write_bytes(&mut self, addr: u32, data: &[u8]) {
-        self.mem_write_bytes64(addr as u64, data);
-    }
-
-    /// Write a full 32-bit MMIO register in one bus transaction. `mem_write_bytes`
-    /// intentionally writes byte-by-byte, which is wrong for OR-to-set PFIC
-    /// registers used by the EVT IRQ tests and by guest `sw` instructions.
     pub fn mem_write_u32(&mut self, addr: u32, value: u32) {
         let mut inner = self.inner.borrow_mut();
         if let Some(chip) = &mut inner.chip {
@@ -1972,39 +1471,27 @@ impl Machine {
     pub fn mem_write_bytes64(&mut self, addr: u64, data: &[u8]) {
         let mut inner = self.inner.borrow_mut();
         if let Some(chip) = &mut inner.chip {
-            for (i, b) in data.iter().enumerate() {
-                let _ = chip.write(1, addr + i as u64, *b as u64);
-            }
+            for (i, b) in data.iter().enumerate() { let _ = chip.write(1, addr + i as u64, *b as u64); }
             return;
         }
         let a = addr as usize;
         let end = (a + data.len()).min(inner.mem.len());
-        if a < end {
-            inner.mem[a..end].copy_from_slice(&data[..end - a]);
-        }
+        if a < end { inner.mem[a..end].copy_from_slice(&data[..end - a]); }
     }
 
-    pub fn mem_read_bytes(&self, addr: u32, len: usize) -> Vec<u8> {
-        self.mem_read_bytes64(addr as u64, len)
-    }
+    pub fn mem_read_bytes(&self, addr: u32, len: usize) -> Vec<u8> { self.mem_read_bytes64(addr as u64, len) }
 
     pub fn mem_read_bytes64(&self, addr: u64, len: usize) -> Vec<u8> {
         let mut inner = self.inner.borrow_mut();
         if let Some(chip) = &mut inner.chip {
             let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                out.push(chip.read(1, addr + i as u64).unwrap_or(Ok(0)).unwrap_or(0) as u8);
-            }
+            for i in 0..len { out.push(chip.read(1, addr + i as u64).unwrap_or(Ok(0)).unwrap_or(0) as u8); }
             return out;
         }
         let a = addr as usize;
         let start = a.min(inner.mem.len());
         let end = a.saturating_add(len).min(inner.mem.len());
-        if start >= end {
-            Vec::new()
-        } else {
-            inner.mem[start..end].to_vec()
-        }
+        if start >= end { Vec::new() } else { inner.mem[start..end].to_vec() }
     }
 
     pub fn mem_read_u32(&self, addr: u32) -> u32 {
@@ -2021,5 +1508,55 @@ impl Machine {
         let n = b.len().min(8);
         out[..n].copy_from_slice(&b[..n]);
         u64::from_le_bytes(out)
+    }
+}
+
+impl crate::debug::DebugHart for Machine {
+    fn xlen(&self) -> u8 {
+        self.xlen
+    }
+
+    fn debug_halted(&self) -> bool {
+        Machine::debug_halted(self)
+    }
+
+    fn debug_halt(&mut self, cause: u64) {
+        Machine::debug_halt(self, cause);
+    }
+
+    fn debug_resume(&mut self) {
+        Machine::debug_resume(self);
+    }
+
+    fn debug_step_once(&mut self) -> Result<(), String> {
+        Machine::debug_step_once(self)
+    }
+
+    fn read_gpr(&mut self, reg: usize) -> u64 {
+        self.debug_read_gpr(reg)
+    }
+
+    fn write_gpr(&mut self, reg: usize, value: u64) {
+        self.debug_write_gpr(reg, value);
+    }
+
+    fn read_csr(&mut self, csr: u16) -> Option<u64> {
+        self.debug_read_csr(csr)
+    }
+
+    fn write_csr(&mut self, csr: u16, value: u64) -> bool {
+        self.debug_write_csr(csr, value)
+    }
+
+    fn read_mem(&mut self, addr: u64, len: usize) -> Vec<u8> {
+        self.debug_read_mem(addr, len)
+    }
+
+    fn write_mem(&mut self, addr: u64, data: &[u8]) -> bool {
+        self.debug_write_mem(addr, data)
+    }
+
+    fn reset_hart(&mut self) {
+        self.debug_reset_hart();
     }
 }

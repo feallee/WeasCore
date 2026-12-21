@@ -4,11 +4,8 @@
 use weas_sim::encoding::{i_type, s_type, u_type, Program};
 use weas_sim::Machine;
 
-const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../cores/rv32imac.lua");
-const SCRIPTED_BOARD: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/scripted_board.lua"
-);
+const KERNEL: &str = "rv32imac";
+const SCRIPTED_BOARD: &str = "scripted_board";
 
 fn machine() -> Machine {
     let mut m = Machine::with_mem_size(KERNEL, 1 << 20).unwrap();
@@ -113,7 +110,7 @@ fn qingke_csr_align() {
 }
 
 // ---------------------------------------------------------------- definitions
-/// Chip definitions are loaded from Lua; no address is hardcoded in Rust.
+/// Chip definitions are compiled into Rust; no address is hardcoded in the engine.
 #[test]
 fn chip_definition_script() {
     let def = weas_sim::defs::load_chip("ch32v307").unwrap();
@@ -129,14 +126,14 @@ fn chip_definition_script() {
     assert!(weas_sim::defs::load_chip("no_such_chip").is_err());
 }
 
-/// A single board script assembles its chip and runs Lua-defined behaviour.
+/// A single board definition assembles its chip and runs compiled-in behaviour.
 #[test]
 fn scripted_behavior_single_board_entry() {
     let mut m = Machine::with_mem_size(KERNEL, 1 << 20).unwrap();
     m.set_board(SCRIPTED_BOARD).unwrap();
     assert_eq!(m.chip_name(), "Scripted");
     assert_eq!(m.board_name(), Some("Scripted Board"));
-    // The generic model would read 0; the Lua handler returns 0x5A per byte.
+    // The generic model would read 0; the scripted behaviour returns 0x5A per byte.
     assert_eq!(m.mem_read_bytes(0x4000_0000, 4), vec![0x5A; 4]);
     m.mem_write_bytes(0x4000_0000, &[0xFF, 0, 0, 0]);
     assert!(m.step().is_ok());
@@ -171,13 +168,13 @@ fn enable_exti0_falling(m: &mut Machine) {
     m.mem_write_u32(0xE000_E020, 1u32 << 22); // PFIC ISER word0
 }
 
-/// EVT board is now a thin manifest; the device script owns components, nets
-/// and declarative topology for the official examples.
+/// EVT board is a thin manifest; the compiled-in device definition owns
+/// components, nets and declarative topology for the official examples.
 #[test]
 fn evt_board_definition() {
     let board = weas_sim::defs::load_board(EVT_BOARD).unwrap();
     assert_eq!(board.name, "CH32V307EVT");
-    assert!(board.device_path.as_ref().unwrap().ends_with("devices/ch32v307_evt.lua"));
+    assert!(board.device_path.as_ref().unwrap().ends_with("devices/ch32v307_evt"));
     assert_eq!(board.components.len(), 5);
     assert!(board.nets.iter().any(|n| n.name == "tim1_pwm"));
     assert_eq!(board.clocks.len(), 3);

@@ -5,7 +5,7 @@
 use weas_sim::elf::{elf_class, Elf64};
 use weas_sim::machine::Machine;
 
-const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../cores/rv64imac.lua");
+const KERNEL: &str = "rv64imac";
 
 fn machine() -> Machine {
     Machine::with_mem_size(KERNEL, 1 << 20).expect("load rv64 kernel")

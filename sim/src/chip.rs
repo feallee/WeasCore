@@ -1,10 +1,11 @@
 // Copyright (C) weas.top team. All rights reserved.
 
-//! Script-driven chip-level models for the RISC-V simulator.
+//! Chip-level hardware models for the RISC-V simulator.
 //!
-//! `chips/*.lua` describes memory regions, peripheral instances, IRQ numbers
-//! and vendor CSRs. This module only supplies behaviour models keyed by the
-//! peripheral `kind`; no CH32-specific address is hardcoded here.
+//! `defs.rs` describes memory regions, peripheral instances, IRQ numbers and
+//! vendor CSRs as compiled-in Rust values. This module only supplies behaviour
+//! models keyed by the peripheral `kind`; no CH32-specific address is hardcoded
+//! here.
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -155,7 +156,7 @@ enum PeriState {
     Unimplemented,
 }
 
-/// Highest-level chip state: assembled entirely from a Lua definition.
+/// Highest-level chip state: assembled entirely from a compiled-in Rust definition.
 pub struct Chip {
     def: ChipDef,
     stores: Vec<Vec<u8>>,
@@ -1182,7 +1183,7 @@ impl Chip {
     // --------------------------------------------------------------- ticking
     /// Advance counter-based peripherals; returns an IRQn that became pending.
     pub fn tick(&mut self) -> Option<u32> {
-        // IRQs raised by Lua behaviour callbacks are collected here.
+        // IRQs raised by component behaviour callbacks are collected here.
         let script_irqs = self.script.as_ref().map(|s| s.drain_irq()).unwrap_or_default();
         for irq in script_irqs {
             self.pending.insert(irq);

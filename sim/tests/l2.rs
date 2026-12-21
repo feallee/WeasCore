@@ -10,7 +10,7 @@ use weas_sim::machine::{
     Machine, CSR_MCAUSE, CSR_MEPC, CSR_MISA, CSR_MSCRATCH, CSR_MSTATUS, CSR_MTVAL, CSR_MTVEC,
 };
 
-const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../cores/rv32imac.lua");
+const KERNEL: &str = "rv32imac";
 
 fn m() -> Machine {
     Machine::new(KERNEL).expect("load kernel")

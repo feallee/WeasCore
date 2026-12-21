@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 
 use weas_sim::encoding::{i_type, j_type, s_type, u_type};
 
-const KERNEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../cores/rv32imac.lua");
+const KERNEL: &str = "rv32imac";
 
 fn write_bin(name: &str, words: &[u32]) -> PathBuf {
     let path = std::env::temp_dir().join(name);
@@ -227,24 +227,24 @@ fn board_owned_vmlinux_profile() {
         stdout.contains("board: riscv-angel vmlinux (vmlinux)"),
         "stdout={stdout}"
     );
-    assert!(stdout.contains("rv64imac.lua"), "stdout={stdout}");
+    assert!(stdout.contains("kernel: rv64imac"), "stdout={stdout}");
     assert!(stdout.contains("mem=10485760 bytes"), "stdout={stdout}");
     assert!(stdout.contains("ELF64: entry="), "stdout={stdout}");
 }
 
-/// A bare `.lua` board file name is resolved under `boards/`; the board
-/// script itself names the firmware, so no `--elf` flag is required.
+/// A plain board name selects the compiled-in EVT board; the board itself
+/// names the firmware, so no `--elf` flag is required.
 #[test]
-fn cli_board_lua_filename_self_contained() {
+fn cli_board_name_self_contained() {
     let out = Command::new(env!("CARGO_BIN_EXE_weas-sim"))
-        .args(["--board", "ch32v307_evt.lua", "--max-steps", "1"])
+        .args(["--board", "ch32v307_evt", "--max-steps", "1"])
         .output()
         .expect("run weas-sim");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
     assert!(
-        stdout.contains("board: CH32V307EVT (ch32v307_evt.lua)"),
+        stdout.contains("board: CH32V307EVT (ch32v307_evt)"),
         "stdout={stdout}"
     );
     assert!(stdout.contains("ELF32: entry="), "stdout={stdout}");
@@ -254,14 +254,14 @@ fn cli_board_lua_filename_self_contained() {
 #[test]
 fn cli_evt_board_self_contained() {
     let out = Command::new(env!("CARGO_BIN_EXE_weas-sim"))
-        .args(["--board", "ch32v307_evt.lua", "--max-steps", "1"])
+        .args(["--board", "ch32v307_evt", "--max-steps", "1"])
         .output()
         .expect("run weas-sim");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
     assert!(
-        stdout.contains("board: CH32V307EVT (ch32v307_evt.lua)"),
+        stdout.contains("board: CH32V307EVT (ch32v307_evt)"),
         "stdout={stdout}"
     );
     assert!(stdout.contains("chip: CH32V307VCT6 (from board)"), "stdout={stdout}");
@@ -273,7 +273,7 @@ fn cli_evt_board_self_contained() {
 #[test]
 fn cli_evt_usart_printf_runs() {
     let out = Command::new(env!("CARGO_BIN_EXE_weas-sim"))
-        .args(["--board", "ch32v307_evt.lua"])
+        .args(["--board", "ch32v307_evt"])
         .output()
         .expect("run weas-sim");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -281,4 +281,83 @@ fn cli_evt_usart_printf_runs() {
     assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
     assert!(stdout.contains("SystemClk:96000000"), "stdout={stdout}");
     assert!(stdout.contains("This is printf example"), "stdout={stdout}");
+}
+
+fn firmware(name: &str) -> String {
+    format!(
+        "{}/../firmware/{name}.elf",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+/// Run a real CH32V307EVT example ELF (built from the official EVT sources)
+/// on the EVT board and return its combined output.
+fn run_evt_elf(name: &str, max_steps: u64) -> (String, String) {
+    let elf = firmware(name);
+    let out = Command::new(env!("CARGO_BIN_EXE_weas-sim"))
+        .args([
+            "--board", "ch32v307_evt",
+            "--elf", &elf,
+            "--max-steps", &max_steps.to_string(),
+        ])
+        .output()
+        .expect("run weas-sim");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn cli_evt_gpio_toggle_runs() {
+    let (stdout, stderr) = run_evt_elf("GPIO_Toggle", 200_000);
+    assert!(stderr.is_empty(), "stderr={stderr}");
+    assert!(stdout.contains("GPIO Toggle TEST"), "stdout={stdout}");
+    assert!(stdout.contains("ELF32: entry="), "stdout={stdout}");
+}
+
+#[test]
+fn cli_evt_usart_interrupt_runs() {
+    let (stdout, stderr) = run_evt_elf("USART_Interrupt", 200_000);
+    assert!(stderr.is_empty(), "stderr={stderr}");
+    assert!(stdout.contains("USART Interrupt TEST"), "stdout={stdout}");
+}
+
+#[test]
+fn cli_evt_exti0_runs() {
+    let (stdout, stderr) = run_evt_elf("EXTI0", 200_000);
+    assert!(stdout.contains("EXTI0 Test"), "stdout={stdout}");
+    // EXTI0 toggles GPIOA; the chip logs GPIO writes to stderr as a diagnostic.
+    assert!(stderr.contains("chip: GPIOA ="), "stderr={stderr}");
+    assert!(!stderr.contains("unimplemented MMIO"), "stderr={stderr}");
+}
+
+#[test]
+fn cli_evt_tim_int_runs() {
+    let (stdout, stderr) = run_evt_elf("TIM_INT", 200_000);
+    assert!(stderr.is_empty(), "stderr={stderr}");
+    assert!(stdout.contains("SystemClk:96000000"), "stdout={stdout}");
+    assert!(stdout.contains("ELF32: entry="), "stdout={stdout}");
+}
+
+#[test]
+fn cli_evt_dma_mem2mem_runs() {
+    // DMA is driven by the chip tick integrated into Machine::step; the
+    // firmware copies SRC_BUF to DST_BUF, compares them and reports success.
+    let (stdout, stderr) = run_evt_elf("DMA_MEM2MEM", 2_000_000);
+    assert!(stderr.is_empty(), "stderr={stderr}");
+    assert!(stdout.contains("DMA MEM2MEM TEST"), "stdout={stdout}");
+    assert!(stdout.contains("DMA Transfer Success"), "stdout={stdout}");
+    assert!(!stdout.contains("DMA Transfer Fail"), "stdout={stdout}");
+}
+
+#[test]
+fn cli_evt_systick_interrupt_runs() {
+    // The firmware sets CMP = SystemCoreClock-1 (96 MHz); a full period needs
+    // ~96M host steps. Here we only assert the real ELF loads and runs; the
+    // SysCnt edge interrupt itself is covered by the chip-level unit tests.
+    let (stdout, stderr) = run_evt_elf("SYSTICK_Interrupt", 200_000);
+    assert!(stderr.is_empty(), "stderr={stderr}");
+    assert!(stdout.contains("SystemClk:96000000"), "stdout={stdout}");
+    assert!(stdout.contains("ELF32: entry="), "stdout={stdout}");
 }

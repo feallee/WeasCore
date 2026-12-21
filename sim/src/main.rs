@@ -3,13 +3,17 @@
 //! Command-line simulator host.
 //!
 //! Examples
-//!   weas-sim --board ch32v307_eval.lua               # board script owns chip/firmware/console
-//!   weas-sim --board vmlinux.lua                     # core/ELF/memory come from the board script
-//!   weas-sim --board <board_file_name>.lua [--elf PATH]
+//!   weas-sim --board ch32v307_evt               # board owns chip/firmware/console
+//!   weas-sim --board vmlinux                    # core/ELF/memory come from the board
+//!   weas-sim --board <board_name> [--elf PATH]
 //!   weas-sim --elf test.elf --max-steps 200000
-//!   weas-sim --kernel cores/rv64imac.lua --elf vmlinux --mem-size 0x400000
+//!   weas-sim --kernel rv64imac --elf vmlinux --mem-size 0x400000
 //!   weas-sim --bin prog.bin --bin-addr 0 --max-steps 10000 --dump
 //!   weas-sim --elf test.elf --tohost 0x80001000
+//!
+//! Everything is compiled into Rust: the ISA engines, chip/board definitions and
+//! peripheral behaviour. No script file is read at runtime. `--board` and
+//! `--kernel` take plain names (e.g. `vmlinux`, `rv64imac`).
 //!
 //! `--tohost` 指向一个 32 位字：写 1 表示 PASS，写其他非 0 值表示 FAIL。
 //! 退出码 0/1 供脚本判定。ELF class 自动选择 RV32/RV64 内核（可用 `--kernel` 覆盖）。
@@ -70,19 +74,14 @@ fn resolve_board_path(asset: &str, base: &std::path::Path) -> Result<String, Str
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Accept `rv64imac`, `rv64imac.lua`, or `cores/rv64imac.lua` in scripts.
-fn resolve_kernel_spec(spec: &str, base: &std::path::Path) -> Result<String, String> {
-    let with_lua = if spec.ends_with(".lua") {
-        spec.to_string()
-    } else {
-        format!("{spec}.lua")
-    };
-    for candidate in [spec.to_string(), with_lua.clone(), format!("cores/{with_lua}")] {
-        if let Ok(path) = resolve_board_path(&candidate, base) {
-            return Ok(path);
-        }
-    }
-    Err(format!("kernel not found: {spec}"))
+/// Normalise an ISA profile to a plain name such as `rv32imac` / `rv64imac`.
+/// The engines are compiled into Rust, so no script file is looked up; the
+/// name is only inspected for the `rv64` substring to select the ABI.
+/// Legacy `.lua` suffixes and `cores/` prefixes are stripped for compatibility.
+fn resolve_kernel_spec(spec: &str) -> String {
+    let name = spec.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(spec);
+    let name = name.strip_suffix(".lua").unwrap_or(name);
+    name.to_string()
 }
 
 struct Args {
@@ -100,6 +99,12 @@ struct Args {
     dump: bool,
     dump_mem: Option<(u32, u32)>,
     bench: Option<usize>,
+    /// GDB RSP server port (127.0.0.1).
+    gdb_port: Option<u16>,
+    /// OpenOCD remote_bitbang bridge port (127.0.0.1).
+    rbb_port: Option<u16>,
+    /// Wire-level protocol codec for `--rbb-port`: jtag (default) or swd.
+    debug_wire: String,
 }
 
 fn parse_args() -> Args {
@@ -116,6 +121,9 @@ fn parse_args() -> Args {
         dump: false,
         dump_mem: None,
         bench: None,
+        gdb_port: None,
+        rbb_port: None,
+        debug_wire: "jtag".to_string(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -140,19 +148,297 @@ fn parse_args() -> Args {
                 let len = parse_u32(&it.next().unwrap_or_default());
                 a.dump_mem = Some((addr, len));
             }
+            "--gdb" => {
+                a.gdb_port = it.next().and_then(|s| s.parse().ok());
+                if a.gdb_port.is_none() {
+                    eprintln!("--gdb needs a TCP port (e.g. --gdb 3333)");
+                    std::process::exit(2);
+                }
+            }
+            "--rbb-port" => {
+                a.rbb_port = it.next().and_then(|s| s.parse().ok());
+                if a.rbb_port.is_none() {
+                    eprintln!("--rbb-port needs a TCP port (e.g. --rbb-port 9824)");
+                    std::process::exit(2);
+                }
+            }
+            "--debug-wire" => {
+                a.debug_wire = it.next().unwrap_or_default();
+            }
             "-h" | "--help" => {
                 println!(
-                    "weas-sim --board <board_file_name>.lua [--kernel PATH]\n         [--elf PATH | --bin PATH [--bin-addr ADDR]] [--mem-size BYTES] [--tohost ADDR]\n         [--max-steps N] [--dump] [--dump-mem ADDR LEN]\n\n--board is the single entry point: board -> chip -> (kernel + memory +\nperipherals) -> components + nets. `chips/*.lua` selects the kernel and owns\nRAM; `boards/*.lua` may also name the ELF image and console behavior.\nA bare file name such as `ch32v307_eval.lua` is resolved under `boards/`; a\nfull path is used as-is. CLI flags override script-declared values."
+                    "weas-sim --board <board_name> [--kernel NAME]\n         [--elf PATH | --bin PATH [--bin-addr ADDR]] [--mem-size BYTES] [--tohost ADDR]\n         [--max-steps N] [--dump] [--dump-mem ADDR LEN]\n         [--gdb PORT] [--rbb-port PORT] [--debug-wire jtag|swd]\n\n--board is the single entry point: board -> chip -> (ISA + memory +\nperipherals) -> components + nets. Everything is compiled into Rust; no\nscript file is read at runtime. `--board` takes a plain name such as\n`vmlinux` or `ch32v307_evt`; `--kernel` takes `rv32imac` or `rv64imac`.\nCLI flags override board-declared values.\n\nDebug servers (both listen on 127.0.0.1, start halted at the reset PC):\n  --gdb PORT           GDB RSP server (gdb: target remote 127.0.0.1:PORT)\n  --rbb-port PORT      remote_bitbang bridge for OpenOCD (JTAG DTM 0.13 by\n                       default; the wire codec is pluggable via --debug-wire)\n  --debug-wire NAME    wire codec for --rbb-port: jtag (default) or swd"
                 );
                 std::process::exit(0);
             }
             other => {
-                eprintln!("unknown arg: {other}");
-                std::process::exit(2);
+                if let Some(v) = other.strip_prefix("--gdb=") {
+                    a.gdb_port = v.parse().ok();
+                    if a.gdb_port.is_none() {
+                        eprintln!("--gdb needs a TCP port");
+                        std::process::exit(2);
+                    }
+                } else if let Some(v) = other.strip_prefix("--rbb-port=") {
+                    a.rbb_port = v.parse().ok();
+                    if a.rbb_port.is_none() {
+                        eprintln!("--rbb-port needs a TCP port");
+                        std::process::exit(2);
+                    }
+                } else if let Some(v) = other.strip_prefix("--debug-wire=") {
+                    a.debug_wire = v.to_string();
+                } else {
+                    eprintln!("unknown arg: {other}");
+                    std::process::exit(2);
+                }
             }
         }
     }
     a
+}
+
+fn write_nonblocking(stream: &mut std::net::TcpStream, data: &[u8]) {
+    use std::io::Write;
+    let mut off = 0usize;
+    let mut spins = 0;
+    while off < data.len() {
+        match stream.write(&data[off..]) {
+            Ok(n) => {
+                off += n;
+                spins = 0;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                spins += 1;
+                if spins > 2000 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// Interactive debug session: expose the GDB RSP server and/or the
+/// remote_bitbang bridge (OpenOCD) and multiplex them with target execution.
+fn run_debug_session(
+    machine: &mut Machine,
+    gdb_port: Option<u16>,
+    rbb_port: Option<u16>,
+    wire: &str,
+) -> ExitCode {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+    use weas_sim::debug::{codec_by_name, DebugModule, WIRE_CODEC_NAMES};
+    use weas_sim::gdb::{GdbControl, GdbServer};
+
+    let idcode = DebugModule::new().idcode();
+    let mut codec = match codec_by_name(wire, idcode) {
+        Some(c) => c,
+        None => {
+            eprintln!(
+                "unknown --debug-wire '{wire}' (supported: {})",
+                WIRE_CODEC_NAMES.join(", ")
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let mut dm = DebugModule::new();
+
+    let bind = |port: u16, what: &str| -> Result<TcpListener, ExitCode> {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => {
+                let _ = l.set_nonblocking(true);
+                println!("debug: {what} listening on 127.0.0.1:{port}");
+                Ok(l)
+            }
+            Err(e) => {
+                eprintln!("debug: cannot bind {what} port {port}: {e}");
+                Err(ExitCode::from(2))
+            }
+        }
+    };
+    let gdb_listener = match gdb_port {
+        Some(p) => match bind(p, "GDB RSP") {
+            Ok(l) => Some(l),
+            Err(c) => return c,
+        },
+        None => None,
+    };
+    let rbb_listener = match rbb_port {
+        Some(p) => match bind(p, &format!("remote_bitbang [{}]", codec.name())) {
+            Ok(l) => Some(l),
+            Err(c) => return c,
+        },
+        None => None,
+    };
+
+    let mut gdb: Option<GdbServer> = None;
+    let mut rbb: Option<TcpStream> = None;
+    let mut rbb_buf = [0u8; 1024];
+    let mut ever_connected = false;
+    let mut skip_bp_pc: Option<u64> = None;
+
+    // A debug session starts halted at the reset PC so a debugger can inspect
+    // state before the first `continue`/`resume`.
+    machine.debug_halt(3);
+
+    loop {
+        let mut activity = false;
+
+        if let Some(l) = &gdb_listener {
+            if gdb.is_none() {
+                if let Ok((s, _)) = l.accept() {
+                    println!("debug: GDB client connected");
+                    gdb = Some(GdbServer::new(s, machine.xlen()));
+                    ever_connected = true;
+                    activity = true;
+                }
+            }
+        }
+        if let Some(l) = &rbb_listener {
+            if rbb.is_none() {
+                if let Ok((s, _)) = l.accept() {
+                    println!("debug: remote_bitbang client connected");
+                    let _ = s.set_nonblocking(true);
+                    let _ = s.set_nodelay(true);
+                    rbb = Some(s);
+                    codec.reset();
+                    ever_connected = true;
+                    activity = true;
+                }
+            }
+        }
+
+        // Service remote_bitbang bytes: decode on the wire codec, which drives
+        // the shared DebugModule over DMI.
+        if let Some(s) = rbb.as_mut() {
+            match s.read(&mut rbb_buf) {
+                Ok(0) => {
+                    println!("debug: remote_bitbang client disconnected");
+                    rbb = None;
+                    activity = true;
+                }
+                Ok(n) => {
+                    activity = true;
+                    let bytes = rbb_buf[..n].to_vec();
+                    let mut close = false;
+                    for b in bytes {
+                        if b == b'Q' {
+                            close = true;
+                            break;
+                        }
+                        let resp = codec.feed(b, &mut dm, machine);
+                        if !resp.is_empty() {
+                            write_nonblocking(s, &resp);
+                        }
+                    }
+                    if close {
+                        rbb = None;
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    rbb = None;
+                    activity = true;
+                }
+            }
+        }
+
+        // Service the GDB RSP connection.
+        if let Some(g) = gdb.as_mut() {
+            g.poll_read();
+            if g.closed {
+                gdb = None;
+                activity = true;
+            }
+        }
+        if let Some(g) = gdb.as_mut() {
+            let was_running = g.running;
+            if g.has_pending() {
+                activity = true;
+            }
+            let ctrl = g.process(machine);
+            if ctrl == GdbControl::Running && !was_running {
+                // First instruction after `continue` must not re-stop on a
+                // breakpoint sitting at the resume PC (GDB handles stepped
+                // resumption itself; a first-instruction skip is harmless).
+                skip_bp_pc = Some(machine.pc64());
+            }
+            if g.closed {
+                gdb = None;
+                activity = true;
+            }
+            if ctrl == GdbControl::Exit {
+                return ExitCode::SUCCESS;
+            }
+        }
+
+        if machine.debug_halted() {
+            // External halt while GDB was waiting on `continue`: report it.
+            if let Some(g) = gdb.as_mut() {
+                if g.running {
+                    let pc = machine.debug_pc();
+                    let bp = g.breakpoints.contains(&pc);
+                    g.send_stop_reply(if bp { 5 } else { 2 }, bp);
+                }
+            }
+        } else {
+            // Target is running: advance in small chunks so debug requests
+            // (remote_bitbang haltreq / GDB Ctrl-C / breakpoints) stay
+            // responsive.
+            let mut ran = 0usize;
+            while ran < 512 {
+                if machine.debug_halted() {
+                    break;
+                }
+                if let Some(g) = gdb.as_ref() {
+                    if g.running {
+                        let pc = machine.pc64();
+                        if skip_bp_pc == Some(pc) {
+                            skip_bp_pc = None;
+                        } else if g.breakpoints.contains(&pc) {
+                            machine.debug_halt(1);
+                            break;
+                        }
+                    }
+                }
+                if let Err(e) = machine.step() {
+                    eprintln!("execution error in debug session: {e}");
+                    return ExitCode::from(1);
+                }
+                ran += 1;
+                if machine.halted() {
+                    break;
+                }
+            }
+            if ran > 0 {
+                activity = true;
+            }
+            if machine.debug_halted() {
+                if let Some(g) = gdb.as_mut() {
+                    if g.running {
+                        let pc = machine.debug_pc();
+                        let bp = g.breakpoints.contains(&pc);
+                        g.send_stop_reply(if bp { 5 } else { 2 }, bp);
+                    }
+                }
+            } else if machine.halted() {
+                if let Some(g) = gdb.as_mut() {
+                    if g.running {
+                        g.send_stop(5);
+                    }
+                }
+            }
+        }
+
+        if ever_connected && gdb.is_none() && rbb.is_none() {
+            return ExitCode::SUCCESS;
+        }
+        if !activity {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -258,26 +544,11 @@ fn main() -> ExitCode {
         .or_else(|| chip_def.as_ref().and_then(|d| d.kernel.clone()))
         .or_else(|| board_def.as_ref().and_then(|d| d.kernel.clone()));
     let kernel = if let Some(spec) = kernel_spec {
-        match resolve_kernel_spec(&spec, board_base) {
-            Ok(path) => path,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(2);
-            }
-        }
+        resolve_kernel_spec(&spec)
+    } else if elf_class == 64 && args.chip.is_none() {
+        "rv64imac".to_string()
     } else {
-        let fallback = if elf_class == 64 && args.chip.is_none() {
-            "rv64imac"
-        } else {
-            "rv32imac"
-        };
-        match resolve_kernel_spec(fallback, board_base) {
-            Ok(path) => path,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(2);
-            }
-        }
+        "rv32imac".to_string()
     };
 
     let needed = elf64.as_ref().map(|e| e.max_addr()).unwrap_or(0);
@@ -387,6 +658,12 @@ fn main() -> ExitCode {
     let console = std::env::var("WEAS_NO_CONSOLE").is_err();
     if console {
         machine.enable_console();
+    }
+
+    // The hart reset address for debuggers is the firmware entry point.
+    machine.set_debug_reset_pc(machine.pc64());
+    if args.gdb_port.is_some() || args.rbb_port.is_some() {
+        return run_debug_session(&mut machine, args.gdb_port, args.rbb_port, &args.debug_wire);
     }
 
     if let Some(n) = args.bench {
